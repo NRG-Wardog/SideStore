@@ -185,7 +185,7 @@ final class FixturePortalBackend: @unchecked Sendable {
     var auth = Auth()
 }
 enum V3SideStoreServiceError: Error { case authRequired }
-enum OperationError: Error { case notAuthenticated, unknownResult, cancelled }
+enum OperationError: Error { case notAuthenticated, unknownResult, cancelled; case invalidOperationContext(String) }
 final class AnisetteConfigManager: @unchecked Sendable {
     static let shared = AnisetteConfigManager()
     func resolvedXcodeVersion() async -> String { "synthetic-version" }
@@ -208,6 +208,9 @@ struct InstalledApp: Sendable {
     static var fixture: Self { Self(anisette: AnisetteData(identity: Data(), otp: 0, clientInfo: "synthetic")) }
 }
 final class RefreshGroup: @unchecked Sendable {
+    // Observation-only external boundary; no readiness is synthesized.
+    private(set) var boundTransportRunID: String?
+    func bindTransportObservation(to runID: String) { boundTransportRunID = runID }
     var completionHandler: (([String: Result<InstalledApp, Error>]) -> Void)?
     var beginInstallationHandler: ((InstalledApp) -> Void)?
     var activeTask: Task<Void, Never>?
@@ -227,7 +230,16 @@ final class BackgroundRefreshAppsOperation: @unchecked Sendable {
     func debugLog(_ message: String) {}
     func persistAutomaticHostHandoff() {}
     func scheduleFinishedRefreshingNotification(for result: Result<[String: Result<InstalledApp, Error>], Error>) {}
-    func persistAutomaticRefreshVerification(results: [String: Result<InstalledApp, Error>], attemptedAppIDs: [String]) {}
+    var persistedVerificationGroup: RefreshGroup?
+    var persistedResultIDs: Set<String> = []
+    var persistedAttemptedIDs: [String] = []
+    var persistedRunID: String?
+    func persistAutomaticRefreshVerification(results: [String: Result<InstalledApp, Error>], attemptedAppIDs: [String], group: RefreshGroup, runID: String) {
+        persistedRunID = runID
+        persistedVerificationGroup = group
+        persistedResultIDs = Set(results.keys)
+        persistedAttemptedIDs = attemptedAppIDs
+    }
     func setProgress(_ value: Int) {}
 }
 enum FixturePipelineBoundary {
@@ -300,4 +312,16 @@ func fixtureAsyncThrows(_ label: String, _ operation: () async throws -> Void) a
     catch is FixtureFailure { throw FixtureFailure.assertion(label + ": unexpected fixture boundary") }
     catch { return }
     throw FixtureFailure.assertion(label + ": expected failure")
+}
+
+// This pre-existing RemoteMac suite leaves the separate ODA route nil. Actual
+// ODA staging/cancellation/commit gates execute in .ci/owned-oda, not this double.
+enum OwnedODAAuthenticationError: Error { case conflictingRoutes }
+enum OwnedODAAuthentication {
+    @TaskLocal static var current: OwnedODAAuthenticationContext?
+}
+final class OwnedODAAuthenticationContext: @unchecked Sendable {
+    func checkActive() throws { throw FixtureFailure.nativeBoundary }
+    func invalidate() {}
+    func fetch() async throws -> AnisetteData { throw FixtureFailure.nativeBoundary }
 }

@@ -195,7 +195,9 @@ public class DeveloperPortalProxy {
         try verifyCurrent(context)
         let certificate = try await V3RemoteRequestLeases.$admitted.withValue(context.admission) {
             try await ILoaderRemoteAuthentication.$current.withValue(context.remoteContext) {
-                try await ALTAppleAPI.shared.addCertificate(request: request, machineIdentifier: dispatched.machineIdentifier, type: type, to: team, session: context.session)
+                try await OwnedODAAuthentication.$current.withValue(context.admission.ownedODAContext) {
+                    try await ALTAppleAPI.shared.addCertificate(request: request, machineIdentifier: dispatched.machineIdentifier, type: type, to: team, session: context.session)
+                }
             }
         }
         guard let der = certificate.data, V3PendingCertificateKeyProof.matches(certificateDER: der, privateKeyPEM: dispatched.privateKey) else { throw V3PendingCertificateCreationError.invalidProof }
@@ -418,6 +420,21 @@ public class DeveloperPortalProxy {
         let session = context.session
         let team = try await self.getBoundTeam(team, context: context)
         return try await self.awaitBound(context) { try await ALTAppleAPI.shared.listProvisioningProfiles(includeTeamProfiles: includeTeamProfiles, for: team, session: session) }
+    }
+
+    // Only this bound factory can lend current app-account ownership to the
+    // dedicated Apple-origin transport. It never substitutes a caller session.
+    func makePreservationProfileOperation(team: ALTTeam, bundleIdentifier: String,
+        admission: @escaping () throws -> Void) async throws -> AppleProfileOperation {
+        let bound = try await getBoundSession()
+        let selected = try await getBoundTeam(team, context: bound)
+        try verifyCurrent(bound)
+        try admission()
+        return try ALTAppleAPI.shared.makePreservationProfileOperation(team: selected,
+            session: bound.session, bundleIdentifier: bundleIdentifier) { [self] in
+                try verifyCurrent(bound)
+                try admission()
+        }
     }
 
     public func downloadProvisioningProfile(for appID: ALTAppID, isTeamProfile: Bool = true, deviceType: ALTDeviceType = DeveloperPortalProxy.currentDeviceType, team: ALTTeam? = nil) async throws -> ALTProvisioningProfile {

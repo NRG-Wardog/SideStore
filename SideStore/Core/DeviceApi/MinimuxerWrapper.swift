@@ -37,6 +37,11 @@ final class V3PairingTransportReceipt: @unchecked Sendable {
         self.digest = digest; self.mode = mode
     }
 
+    func observationGeneration() -> UUID {
+        lock.lock(); defer { lock.unlock() }
+        return generation
+    }
+
     func ticket(contents: String, mode: PairingProtocol) -> UUID? {
         let digest = Data(SHA256.hash(data: Data(contents.utf8)))
         lock.lock(); defer { lock.unlock() }
@@ -327,6 +332,18 @@ func installProvisioningProfiles(_ profileData: Data) async throws {
     try await withRemotePairingRetry {
         try await minimuxer.core.installProvisioningProfile(profile: profileData)
     }
+    #endif
+}
+
+// Preservation refresh must never replay an install after an uncertain ACK.
+// Connection establishment may recover before dispatch inside the gateway, but
+// this mutating operation is invoked exactly once. Failed/uncertain ACK remains
+// unconfirmed; only acknowledged completion proceeds to normal readback.
+func installPreservationProvisioningProfile(_ profileData: Data) async throws {
+    #if targetEnvironment(simulator)
+    debugLog("[SideStore] preservation profile installation is no-op on simulator")
+    #else
+    try await minimuxer.core.installProvisioningProfile(profile: profileData)
     #endif
 }
 

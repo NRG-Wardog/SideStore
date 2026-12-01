@@ -26,7 +26,8 @@ final class PipelineExecutor: @unchecked Sendable {
         group: RefreshGroup,
         downloadingApp: AppProtocol,
         permissionsMode: PermissionReviewMode,
-        operationProgress: Progress?
+        operationProgress: Progress?,
+        refreshAdmission: (() throws -> Void)? = nil
     ) async throws -> InstalledApp {
         var finalApp: InstalledApp?
         
@@ -38,7 +39,8 @@ final class PipelineExecutor: @unchecked Sendable {
                 group: group,
                 downloadingApp: downloadingApp,
                 permissionsMode: permissionsMode,
-                progress: operationProgress
+                progress: operationProgress,
+                refreshAdmission: refreshAdmission
             ) {
                 finalApp = result
             }
@@ -57,20 +59,20 @@ final class PipelineExecutor: @unchecked Sendable {
         group: RefreshGroup,
         downloadingApp: AppProtocol,
         permissionsMode: PermissionReviewMode,
-        progress: Progress?
+        progress: Progress?,
+        refreshAdmission: (() throws -> Void)?
     ) async throws -> InstalledApp? {
-        var result: Any? = "()"
-        var loggerType: any OperationLogging.Type
-        
-        defer {
-            logOperationResult(result: result, loggerType: loggerType, operation: step)
-        }
-
         // V3_PIPELINE_PHASE_REPORTING_V1: report the authoritative step before it runs.
         if let headlessHandler = context.handler as? V3HeadlessPipelineHandler {
             await headlessHandler.recordPipelinePhase(step,
                 downloadUsesNetwork: downloadingApp.url?.isFileURL == false)
         }
+        // V3_REFRESH_STEP_ADMISSION_V1: after phase reporting suspends, but before
+        // starting another refresh step. No post-mutation bookkeeping is gated.
+        if case .refresh = appOperation { try refreshAdmission?() }
+        var result: Any? = "()"
+        var loggerType: any OperationLogging.Type
+        defer { logOperationResult(result: result, loggerType: loggerType, operation: step) }
         do {
             switch step {
             case .preflightChecks:
@@ -195,6 +197,7 @@ final class PipelineExecutor: @unchecked Sendable {
             case .refreshApp:
                 loggerType = RefreshAppOperation.self
                 let step = try RefreshAppOperation(context: context)
+                if case .refresh = appOperation { step.refreshAdmission = refreshAdmission }
                 let installedApp = try await step.execute(parentProgress: progress)
                 context.installedApp = installedApp
                 result = installedApp
@@ -330,13 +333,22 @@ final class PipelineExecutor: @unchecked Sendable {
             var facts: [String: String] = [:]
             if stage == "signing" {
                 facts["extension_count"] = String(context.targetAppBundle?.appExtensions.count ?? 0)
-                facts["signing_certificate_present"] = context.targetSigningCertificate == nil ? "false" : "true"
-                if let certificate = context.targetSigningCertificate {
-                    facts["signing_certificate_serial_sha256"] = lcSigningHash(certificate.serialNumber)
+                if context.isPreservationRefresh {
+                    facts.merge(lcPreservationCertificateFacts(
+                        verifiedSerial: context.verifiedRefreshCertificate?.serial,
+                        verifiedDER: context.verifiedRefreshCertificate?.data)) { _, observed in observed }
+                } else {
+                    facts["signing_certificate_present"] = context.targetSigningCertificate == nil ? "false" : "true"
+                    if let certificate = context.targetSigningCertificate {
+                        facts["signing_certificate_serial_sha256"] = lcSigningHash(certificate.serialNumber)
+                    }
                 }
             }
             if case .refresh = appOperation {
                 facts.merge(lcRefreshFailureFacts(error, sourceStep: sourceStep)) { existing, _ in existing }
+            } else if let certificateError = error as? OCSPValidationError,
+                      case .verificationUnavailable = certificateError {
+                facts["refresh_failure_kind"] = "certificateVerificationUnavailable"
             }
             throw lcStructuredSigningFailure(error, stage: stage, sourceStep: sourceStep, facts: facts)
         }
@@ -409,6 +421,15 @@ enum V3RefreshFailureBoundary: String, CaseIterable {
 // unknown. Readiness additionally recognizes only exact local VPN guard text;
 // arbitrary noDevice/backend payloads must never authorize an enable request.
 func lcRefreshFailureFacts(_ error: Error, sourceStep: String? = nil) -> [String: String] {
+    if let selection = error as? V3RefreshSelectionFailure,
+       sourceStep == "refreshApplication" ||
+       (sourceStep == "provisioningProfileFetch" && selection.reason.rawValue.hasPrefix("preservation")) {
+        return selection.facts
+    }
+    let certificateError = error as NSError
+    if certificateError.domain == "V3CertificateVerification", certificateError.code == 6 {
+        return ["refresh_failure_kind": "certificateVerificationUnavailable"]
+    }
     guard let operation = error as? OperationError else { return [:] }
     let kind: String
     switch operation {
@@ -535,6 +556,17 @@ func lcSafeSigningCause(_ error: Error, portalResponse: Bool = false) -> String 
         }
     }
     return "unknownSigningCause"
+}
+
+// Evidence source for preservation admission only, never the active signing
+// certificate. Missing/empty verified cache evidence must not imply a fallback.
+func lcPreservationCertificateFacts(verifiedSerial: String?, verifiedDER: Data?) -> [String: String] {
+    guard let serial = verifiedSerial, !serial.isEmpty,
+          let der = verifiedDER, !der.isEmpty else {
+        return ["signing_certificate_present": "false", "signing_certificate_source": "unavailable"]
+    }
+    return ["signing_certificate_present": "true", "signing_certificate_source": "verifiedRefreshCache",
+            "signing_certificate_serial_sha256": lcSigningHash(serial)]
 }
 
 func lcSigningHash(_ value: String) -> String {

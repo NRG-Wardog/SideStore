@@ -25,30 +25,73 @@ class FetchProvisioningProfilesOperation: BasePipelineOperation<InstallAppOperat
             throw error
         }
 
+        // V3_PRESERVATION_REFRESH_FETCH_V1: observe first, then renew the
+        // EXISTING portal identity. Never register/reconfigure an identity or
+        // change its App Groups/capabilities to repair missing legacy evidence.
+        if context.isPreservationRefresh {
+            return try await fetchPreservingInstalledAuthorization()
+        }
+
         guard let targetAppBundle = self.context.targetAppBundle else {
             self.debugLog("[FetchProvisioningProfiles] Target app bundle missing in context.")
             throw OperationError.invalidParameters("FetchProvisioningProfilesOperation: context.targetAppBundle is nil")
         }
 
+        try await self.context.validateLegacyReplacementAdmission()
+        try self.context.validateLegacyReplacementBundle(targetAppBundle, signed: false)
         let effectiveBundleId = self.context.targetBundleIdentifier
 
         let appExtensions = targetAppBundle.appExtensions
+        if self.context.validatedReuseMain &&
+            (targetAppBundle.isAltStoreApp || targetAppBundle.bundleIdentifier == Bundle.Info.activeBundleIdentifier ||
+             self.context.bundleIdentifier == StoreApp.altstoreAppID) {
+            throw OperationError.invalidParameters("Experimental ReuseMain is not available for host self-install or self-refresh. Keep the existing signing strategy for the host.")
+        }
+        self.context.validateExtensionSigningCapabilities = self.context.validatedReuseMain || self.context.legacyReplacementBinding != nil
+        self.context.originalExtensionBundleIdentifiers = [:]
+        self.context.previouslyReusedExtensionIdentifiers = []
 
         if let overrideProfile = self.context.overrideProvisioningProfile {
             self.debugLog("[FetchProvisioningProfiles] Using override provisioning profile.")
+            if self.context.validatedReuseMain {
+                let reasons = try await reuseMainRejectionReasons(app: targetAppBundle, profile: overrideProfile)
+                guard reasons.isEmpty else {
+                    throw OperationError.invalidParameters("The override profile cannot safely use ReuseMain: " + reasons.joined(separator: ", ") + ". Select separate provisioning profiles instead.")
+                }
+            }
             var profiles = [effectiveBundleId: overrideProfile]
             if !self.context.useMainProfile, !appExtensions.isEmpty {
                 for appExtension in appExtensions {
-                    let updatedExtensionBundleId = appExtension.bundleIdentifier.replacingOccurrences(of: targetAppBundle.bundleIdentifier, with: effectiveBundleId)
+                    let updatedExtensionBundleId: String
+                    if self.context.legacyReplacementBinding != nil {
+                        updatedExtensionBundleId = try self.context.legacyReplacementProfileKey(originalID: appExtension.bundleIdentifier)
+                    } else {
+                        updatedExtensionBundleId = appExtension.bundleIdentifier.replacingOccurrences(of: targetAppBundle.bundleIdentifier, with: effectiveBundleId)
+                    }
                     profiles[updatedExtensionBundleId] = overrideProfile
                 }
             }
             self.setProgress(100)
             self.debugLog("[FetchProvisioningProfiles] Total override profiles prepared: \(profiles.count)")
+            try self.context.validateLegacyReplacementProfiles(profiles)
             return profiles
         }
 
         let team = try await AuthManager.shared.getAuthenticatedTeam()
+        try await self.context.validateLegacyReplacementAdmission()
+        if let binding = self.context.legacyReplacementBinding {
+            guard team.identifier == binding.teamID else {
+                throw OperationError.invalidParameters("The replacement team changed.")
+            }
+            try await self.context.validateLegacyReplacementAdmission()
+            let appIDs = try await DeveloperPortalProxy.shared.fetchAppIDs(for: team)
+            try await self.context.validateLegacyReplacementAdmission()
+            let desired = Set([binding.resignedBundleID] + Array(binding.extensionIdentities.values))
+            let missing = desired.subtracting(Set(appIDs.map { $0.bundleIdentifier }))
+            guard team.type != .free || missing.count <= max(0, Team.maximumFreeAppIDs - appIDs.count) else {
+                throw OperationError.invalidParameters("Separate replacement profiles exceed the available App ID quota.")
+            }
+        }
         self.debugLog("[FetchProvisioningProfiles] Executing profile preparation; useMainProfile: \(self.context.useMainProfile)")
         
         self.setProgress(10)
@@ -58,10 +101,25 @@ class FetchProvisioningProfilesOperation: BasePipelineOperation<InstallAppOperat
         self.debugLog("[FetchProvisioningProfiles] Main profile prepared successfully.")
         
         var profiles = [effectiveBundleId: profile]
-        
+
+        if self.context.validatedReuseMain, !appExtensions.isEmpty {
+            let reasons = try await reuseMainRejectionReasons(app: targetAppBundle, profile: profile)
+            if !reasons.isEmpty {
+                // Decide before registering extension App IDs. A fallback keeps
+                // all extensions and never silently drops their capabilities.
+                guard try await self.context.handler.extensionRemovalHandler.confirmSeparateExtensionProvisioning(
+                    reasonCodes: reasons, extensionReasonCodes: reuseMainRejectionDetails, extensionCount: appExtensions.count) else {
+                    throw OperationError.cancelled
+                }
+                try Task.checkCancellation()
+                self.context.useMainProfile = false
+            }
+        }
+
         guard !self.context.useMainProfile, !appExtensions.isEmpty else {
             self.setProgress(100)
             self.debugLog("[FetchProvisioningProfiles] Total profiles prepared: \(profiles.count)")
+            try self.context.validateLegacyReplacementProfiles(profiles)
             return profiles
         }
         
@@ -73,7 +131,12 @@ class FetchProvisioningProfilesOperation: BasePipelineOperation<InstallAppOperat
                     self.verboseLog("[FetchProvisioningProfiles] Preparing extension profile...")
                     let extProfile = try await self.provisionAndFetchProfile(for: appExtension, parentAppBundle: targetAppBundle, team: team)
                     // Use customized bundle ID if applicable
-                    let updatedExtensionBundleId = appExtension.bundleIdentifier.replacingOccurrences(of: targetAppBundle.bundleIdentifier, with: effectiveBundleId)
+                    let updatedExtensionBundleId: String
+                    if self.context.legacyReplacementBinding != nil {
+                        updatedExtensionBundleId = try self.context.legacyReplacementProfileKey(originalID: appExtension.bundleIdentifier)
+                    } else {
+                        updatedExtensionBundleId = appExtension.bundleIdentifier.replacingOccurrences(of: targetAppBundle.bundleIdentifier, with: effectiveBundleId)
+                    }
                     self.verboseLog("[FetchProvisioningProfiles] Extension profile prepared.")
                     return (updatedExtensionBundleId, extProfile)
                 }
@@ -97,9 +160,167 @@ class FetchProvisioningProfilesOperation: BasePipelineOperation<InstallAppOperat
         }
         
         self.debugLog("[FetchProvisioningProfiles] Total profiles prepared: \(profiles.count)")
+        try await self.context.validateLegacyReplacementAdmission()
+        try self.context.validateLegacyReplacementProfiles(profiles)
         return profiles
     }
 
+
+    // Explanation metadata only; the existing aggregate rejection and group
+    // fallback decisions remain unchanged.
+    private var reuseMainRejectionDetails: [String: [String]] = [:]
+
+    private func fetchPreservingInstalledAuthorization() async throws -> [String: ALTProvisioningProfile] {
+        try context.profileMutationAdmission?()
+        guard !context.isCellularRefreshGroup, context.legacyReplacementBinding == nil,
+              let certificate = context.verifiedRefreshCertificate, !certificate.data.isEmpty,
+              let read = context.readInstalledProvisioningProfiles else {
+            throw V3PreservationRefreshState.failure(.preservationEvidenceUnavailable)
+        }
+        // The database serial stores only an override certificate; ordinary
+        // active-certificate installs legitimately leave it nil. Reconcile any
+        // recorded value, but derive complete DER authorization from readback.
+        let identity = try await context.dbBackgroundContext.perform { () throws -> (resigned: String, team: String?) in
+            guard let app = self.context.installedApp, app.useMainProfile,
+                  app.bundleIdentifier == self.context.bundleIdentifier,
+                  app.bundleIdentifier != StoreApp.altstoreAppID,
+                  !app.resignedBundleIdentifier.isEmpty,
+                  !certificate.serial.isEmpty,
+                  (app.certificateSerialNumber == nil || app.certificateSerialNumber == certificate.serial) else {
+                throw V3PreservationRefreshState.failure(.preservationIdentityUnavailable)
+            }
+            return (app.resignedBundleIdentifier, app.team?.identifier)
+        }
+        try context.profileMutationAdmission?()
+        let bytes: [Data]
+        do { bytes = try await read() }
+        catch {
+            if error is CancellationError { throw error }
+            throw V3PreservationRefreshState.failure(.preservationEvidenceUnavailable)
+        }
+        try context.profileMutationAdmission?()
+        let team = try await AuthManager.shared.getAuthenticatedTeam()
+        try context.profileMutationAdmission?()
+        guard identity.team == nil || identity.team == team.identifier else {
+            throw V3PreservationRefreshState.failure(.preservationIdentityUnavailable)
+        }
+        if let history = context.acknowledgedReuseMainIdentity {
+            guard history.original == context.bundleIdentifier, history.resigned == identity.resigned,
+                  history.teamID == team.identifier, history.certificateDER == certificate.data else {
+                throw V3PreservationRefreshState.failure(.preservationIdentityUnavailable)
+            }
+        }
+        // Historical device profiles are restrictive observations only. Prepare
+        // all constraints before portal work; never list/download their old UUIDs.
+        let admission = context.profileMutationAdmission
+        let prepared: V3PreservationRefreshState.Prepared
+        do {
+            prepared = try V3PreservationRefreshState.prepare(resignedBundleID: identity.resigned,
+                teamID: team.identifier, signerDER: certificate.data,
+                certificateExpiration: certificate.expiry, inventory: bytes, now: Date(),
+                admission: admission)
+        } catch is CancellationError { throw CancellationError() }
+        catch { throw V3PreservationRefreshState.map(error) }
+
+        var originOperation: AppleProfileOperation?
+        var retainedByState = false
+        defer { if !retainedByState { originOperation?.invalidate() } }
+        let candidate: ALTProvisioningProfile
+        let candidateEvidence: AppleProfileEvidence
+        if let supplied = context.overrideProvisioningProfile {
+            // An override never authorizes generation or inherits old signer trust.
+            // Independently corroborate ONLY its exact candidate bytes, or stop.
+            guard prepared.historical.profilesByUUID[supplied.uuid] == nil else {
+                throw V3PreservationRefreshState.map(PreservedProfilePolicy.Failure.duplicateUUIDConflict)
+            }
+            try V3PreservationRefreshState.checkInventoryBounds([supplied.data])
+            do {
+                let operation = try await DeveloperPortalProxy.shared.makePreservationProfileOperation(
+                    team: team, bundleIdentifier: identity.resigned, admission: { try admission?() })
+                originOperation = operation
+                try admission?()
+                candidateEvidence = try await operation.corroborateExisting(installedCMS: supplied.data,
+                    uuid: supplied.uuid, bundleIdentifier: identity.resigned)
+                try admission?()
+                candidate = candidateEvidence.profile
+            } catch is CancellationError { throw CancellationError() }
+            catch { throw V3PreservationRefreshState.originFailure(error) }
+        } else {
+            // Lookup only the existing App ID. No app/certificate/group/feature
+            // registration, removal, re-sign or alternate install path exists here.
+            let appIDs = try await DeveloperPortalProxy.shared.fetchAppIDs(for: team)
+            try admission?()
+            let matching = appIDs.filter { $0.bundleIdentifier == identity.resigned }
+            guard matching.count == 1, let existing = matching.first else {
+                throw V3PreservationRefreshState.failure(.preservationPortalIdentityUnavailable)
+            }
+            do {
+                let operation = try await DeveloperPortalProxy.shared.makePreservationProfileOperation(
+                    team: team, bundleIdentifier: identity.resigned, admission: { try admission?() })
+                originOperation = operation
+                try admission?()
+                candidateEvidence = try await operation.generateCandidate(for: existing,
+                    deviceType: DeveloperPortalProxy.currentDeviceType)
+                try admission?()
+                candidate = candidateEvidence.profile
+            } catch is CancellationError { throw CancellationError() }
+            catch { throw V3PreservationRefreshState.originFailure(error) }
+        }
+        try admission?()
+        guard let operation = originOperation else {
+            throw V3PreservationRefreshState.failure(.preservationEvidenceUnavailable)
+        }
+        do {
+            context.preservationRefreshState = try V3PreservationRefreshState.finish(prepared: prepared,
+                candidateData: candidate.data, now: Date(), admission: admission,
+                origin: V3AppleProfileOriginEvidence(operation: operation, candidate: candidateEvidence))
+        } catch is CancellationError { throw CancellationError() }
+        catch { throw V3PreservationRefreshState.map(error) }
+        retainedByState = true
+        self.setProgress(100)
+        return [context.targetBundleIdentifier: candidate]
+    }
+
+    private func reuseMainRejectionReasons(app: ALTApplication, profile: ALTProvisioningProfile) async throws -> [String] {
+        reuseMainRejectionDetails = [:]
+        func rejectAll(_ reason: String) -> [String] {
+            for ext in app.appExtensions { reuseMainRejectionDetails[ext.bundleIdentifier] = [reason] }
+            return [reason]
+        }
+        guard profile.expirationDate > Date() else { return rejectAll("mainProfileExpired") }
+        guard self.context.customEntitlementsByBundleID.isEmpty else { return rejectAll("customEntitlementOverridesRequireSeparateProfiles") }
+        let mainEntitlements = try ALTSigner.signingEntitlements(profile: profile, applicationEntitlements: app.entitlements)
+        let hasPersistedAssociation = await self.context.dbBackgroundContext.perform {
+            guard let installed = self.context.installedApp else { return false }
+            return installed.useMainProfile && installed.bundleIdentifier == self.context.bundleIdentifier &&
+                installed.resignedBundleIdentifier == app.bundleIdentifier &&
+                installed.resignedBundleIdentifier == profile.bundleIdentifier
+        }
+        var reasons = Set<String>()
+        for ext in app.appExtensions {
+            guard ext.bundleIdentifier.hasPrefix(app.bundleIdentifier + ".") else {
+                reuseMainRejectionDetails[ext.bundleIdentifier] = ["extensionIdentifierOutsideContainer"]
+                reasons.insert("extensionIdentifierOutsideContainer")
+                continue
+            }
+            let signedExtensionID = profile.bundleIdentifier + ext.bundleIdentifier.dropFirst(app.bundleIdentifier.count)
+            self.context.originalExtensionBundleIdentifiers[signedExtensionID] = ext.bundleIdentifier
+            let previousProfileMatches = hasPersistedAssociation && app.provisioningProfile != nil &&
+                ext.provisioningProfile?.data == app.provisioningProfile?.data
+            if previousProfileMatches { self.context.previouslyReusedExtensionIdentifiers.insert(signedExtensionID) }
+            let decision = ExtensionSigningPolicy.evaluate(strategy: .reuseMainWhenCompatible,
+                mainBundleIdentifier: profile.bundleIdentifier,
+                extensionBundleIdentifier: signedExtensionID,
+                mainEntitlements: mainEntitlements, extensionEntitlements: ext.entitlements,
+                originalExtensionBundleIdentifier: ext.bundleIdentifier,
+                allowPreviouslyReusedMainIdentity: previousProfileMatches)
+            if !decision.reuseMain {
+                reuseMainRejectionDetails[ext.bundleIdentifier] = decision.reasons
+                reasons.formUnion(decision.reasons)
+            }
+        }
+        return reasons.sorted()
+    }
 
     private func getPreferredBundleID(for targetAppBundle: ALTApplication, team: ALTTeam) async -> String? {
         await DatabaseManager.shared.persistentContainer.performBackgroundTask { [weak self] (context) -> String? in
@@ -155,7 +376,14 @@ class FetchProvisioningProfilesOperation: BasePipelineOperation<InstallAppOperat
         }
 
         let bundleID: String
-        if let parentAppBundle {
+        if let binding = self.context.legacyReplacementBinding {
+            try await self.context.validateLegacyReplacementAdmission()
+            guard team.identifier == binding.teamID,
+                  let exactID = parentAppBundle == nil ? (targetAppBundle.bundleIdentifier == binding.originalBundleID ? binding.resignedBundleID : nil) : binding.extensionIdentities[targetAppBundle.bundleIdentifier] else {
+                throw OperationError.invalidParameters("The replacement profile identity is not in the confirmed selection.")
+            }
+            bundleID = exactID
+        } else if let parentAppBundle {
             guard targetAppBundle.bundleIdentifier.hasPrefix(parentAppBundle.bundleIdentifier + ".") else {
                 throw OperationError.invalidApp(reason: "Extension bundle ID does not start with its parent bundle ID.")
             }
@@ -180,17 +408,38 @@ class FetchProvisioningProfilesOperation: BasePipelineOperation<InstallAppOperat
         
         self.debugLog("[FetchProvisioningProfiles] Registering App ID...")
         let appID = try await self.registerAppID(for: targetAppBundle, name: preferredName, bundleIdentifier: bundleID, team: team)
+        try await self.context.validateLegacyReplacementAdmission()
+        if self.context.legacyReplacementBinding != nil, appID.bundleIdentifier != bundleID {
+            throw OperationError.invalidParameters("The replacement portal identity changed.")
+        }
         self.debugLog("[FetchProvisioningProfiles] App ID registered successfully.")
         
         self.debugLog("[FetchProvisioningProfiles] Updating App ID features...")
         let updatedAppID = try await self.updateFeatures(for: appID, targetAppBundle: targetAppBundle, team: team)
+        try await self.context.validateLegacyReplacementAdmission()
+        if self.context.legacyReplacementBinding != nil, updatedAppID.bundleIdentifier != bundleID {
+            throw OperationError.invalidParameters("The replacement portal identity changed.")
+        }
         
         self.debugLog("[FetchProvisioningProfiles] Updating App ID groups...")
         let groupAppID = try await self.updateAppGroups(for: updatedAppID, targetAppBundle: targetAppBundle, team: team)
+        try await self.context.validateLegacyReplacementAdmission()
+        if self.context.legacyReplacementBinding != nil, groupAppID.bundleIdentifier != bundleID {
+            throw OperationError.invalidParameters("The replacement portal identity changed.")
+        }
         
         self.debugLog("[FetchProvisioningProfiles] Fetching provisioning profile from Apple...")
+        try await self.context.validateLegacyReplacementAdmission()
         let profile = try await DeveloperPortalProxy.shared.downloadProvisioningProfile(for: groupAppID, deviceType: DeveloperPortalProxy.currentDeviceType, team: team)
         self.debugLog("[FetchProvisioningProfiles] Provisioning profile fetched.")
+        try await self.context.validateLegacyReplacementAdmission()
+        if let binding = self.context.legacyReplacementBinding {
+            guard profile.bundleIdentifier == bundleID, profile.teamIdentifier == binding.teamID,
+                  profile.certificates.contains(where: { $0.serialNumber == binding.certificateSerial && $0.data == binding.certificateDER }),
+                  profile.expirationDate > Date() else {
+                throw OperationError.invalidParameters("The returned replacement profile changed identity.")
+            }
+        }
         return profile
         }
     }
@@ -209,6 +458,7 @@ private extension FetchProvisioningProfilesOperation{
                 return cachedAppIDs
             }
             self.debugLog("[FetchProvisioningProfiles] Fetching existing App IDs from Apple...")
+            try await self.context.validateLegacyReplacementAdmission()
             let fetchedAppIDs = try await DeveloperPortalProxy.shared.fetchAppIDs(for: team)
             self.context.sharedContext.appIDs = fetchedAppIDs
             self.verboseLog("[FetchProvisioningProfiles] Found \(fetchedAppIDs.count) existing App IDs on portal.")
@@ -228,6 +478,7 @@ private extension FetchProvisioningProfilesOperation{
             let appIDName = self.sanitizeAppIDName(name: name, bundleIdentifier: bundleIdentifier)
             
             self.debugLog("[FetchProvisioningProfiles] Requesting new App ID registration...")
+            try await self.context.validateLegacyReplacementAdmission()
             let appID = try await DeveloperPortalProxy.shared.addAppID(name: appIDName, bundleIdentifier: bundleIdentifier, team: team)
             self.context.sharedContext.appendAppID(appID)
             self.debugLog("[FetchProvisioningProfiles] Successfully registered new App ID on Apple portal.")
@@ -294,6 +545,7 @@ private extension FetchProvisioningProfilesOperation{
         appID.features = targetFeatures
         
         do {
+            try await self.context.validateLegacyReplacementAdmission()
             let updated = try await DeveloperPortalProxy.shared.updateAppID(appID, team: team)
             self.verboseLog("[FetchProvisioningProfiles] Updated App ID features.")
             return updated
@@ -366,6 +618,7 @@ private extension FetchProvisioningProfilesOperation{
                     return cachedGroups
                 }
                 self.debugLog("[FetchProvisioningProfiles] Fetching existing App Groups from Apple...")
+                try await self.context.validateLegacyReplacementAdmission()
                 let fetched = try await DeveloperPortalProxy.shared.fetchAppGroups(for: team)
                 self.context.sharedContext.appGroups = fetched
                 self.verboseLog("[FetchProvisioningProfiles] Found \(fetched.count) existing App Groups on portal.")
@@ -391,6 +644,7 @@ private extension FetchProvisioningProfilesOperation{
                             if let existing = self.context.sharedContext.appGroups?.first(where: { $0.groupIdentifier == adjustedGroupIdentifier }) {
                                 return existing
                             }
+                            try await self.context.validateLegacyReplacementAdmission()
                             let newGroup = try await DeveloperPortalProxy.shared.addAppGroup(name: name, groupIdentifier: adjustedGroupIdentifier, team: team)
                             self.context.sharedContext.appendAppGroup(newGroup)
                             self.verboseLog("[FetchProvisioningProfiles] Created new App Group.")
@@ -404,6 +658,7 @@ private extension FetchProvisioningProfilesOperation{
                 groups.append(group)
             }
             
+            try await self.context.validateLegacyReplacementAdmission()
             try await DeveloperPortalProxy.shared.assignAppID(appID, to: Array(groups), team: team)
             let groupIDs = groups.map { $0.groupIdentifier }
             self.debugLog("[FetchProvisioningProfiles] Assigned App ID to \(groupIDs.count) App Groups.")

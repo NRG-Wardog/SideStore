@@ -183,7 +183,7 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
             }
             catch
             {
-                debugLog("Failed to start DatabaseManager. Error: \(error)")
+                debugLog("[SIDESTORE_STARTUP] database_startup_failed; see sanitized startup diagnostics.")
             }
         }
         
@@ -488,7 +488,7 @@ enum V3WireContract {
         return (id, operation)
     }
 
-    static let operations: Set<String> = ["snapshot", "catalog", "appIcon", "cancel", "refreshSources",
+    static let operations: Set<String> = ["legacyReplacementPrepare", "snapshot", "catalog", "appIcon", "cancel", "refreshSources",
         "refreshAdmissionBegin", "refreshAdmissionEnd",
         "signOut", "syncAppIDs", "clearCache", "jit", "backupResult",
         "authBegin", "authPoll", "authRespond", "authCancel", "authRetryProvisioning", "authReconcileStorage",
@@ -502,7 +502,7 @@ enum V3WireContract {
         "anisetteList", "anisetteReset", "anisetteSync",
         "sidesignGet", "sidesignSet", "sidesignReset", "sidesignImport", "sidesignExport",
         "logTail", "healthSnapshot", "accountExport", "accountImport"]
-    static let readOperations: Set<String> = ["snapshot", "catalog", "appIcon",
+    static let readOperations: Set<String> = ["legacyReplacementPrepare", "snapshot", "catalog", "appIcon",
         "authPoll", "opPoll", "opCancel", "ipaCleanup", "ipaActiveTokens", "authCancel", "certList", "certExportActive", "certPortalList",
         "devTeams", "devDevices", "devAppIDs", "devGroups", "devProfiles",
         "sourcePreview", "settingsGet",
@@ -536,7 +536,7 @@ enum V3WireContract {
             "opRecoveryReconcile", "directRecoveryInspect", "directRecoveryReconcile", "cancel"].contains(operation),
            !canonicalSecretToken(target) { return nil }
         if operation == "ipaCleanup", !canonicalLowercaseFileToken(target) { return nil }
-        if ["appIcon", "jit"].contains(operation),
+        if ["appIcon", "jit", "legacyReplacementPrepare"].contains(operation),
            !acceptsCoreDataTarget(target, entity: "InstalledApp") { return nil }
         if ["sourcePreview", "sourceAddConfirmed"].contains(operation), !isHTTPURL(target) { return nil }
         if operation == "backupResult", !canonicalSecretToken(target) { return nil }
@@ -564,6 +564,7 @@ enum V3WireContract {
     }
 
     private static let requiredPayloadOperations: Set<String> = [
+        "legacyReplacementPrepare",
         "authBegin", "authRetryProvisioning", "authRespond", "opAnswer", "opStart", "opRecoveryPrepare",
         "cancel", "accountExport", "accountImport", "settingsSet", "sidesignSet", "refreshAdmissionEnd",
         "recoveryDiscardUnreadable", "directRecoveryReconcile", "backupResult"
@@ -608,6 +609,9 @@ enum V3WireContract {
                 canonicalSecretToken(payload["nonce"]) &&
                 ["backup", "restore"].contains(payload["action"] as? String ?? "") &&
                 ["success", "failure"].contains(payload["result"] as? String ?? "")
+        case "legacyReplacementPrepare":
+            return Set(payload.keys) == Set(["runID", "requestID"]) &&
+                canonicalSecretToken(payload["runID"]) && canonicalSecretToken(payload["requestID"])
         case "snapshot":
             return Set(payload.keys) == Set(["readinessOnly"]) &&
                 strictBool(payload["readinessOnly"]) == true
@@ -647,7 +651,10 @@ enum V3WireContract {
             return Set(payload.keys) == Set([credentialAnswerKey]) &&
                 credentialAnswerIsBounded(payload[credentialAnswerKey])
         case "opStart":
-            guard Set(payload.keys) == Set(["kind", "target", "session"]),
+            let replacement = payload["kind"] as? String == "legacyReplacement"
+            let keys: Set<String> = replacement ? ["kind", "target", "session", "riskAcknowledgmentVersion", "userConfirmed"] : ["kind", "target", "session"]
+            guard Set(payload.keys) == keys,
+                  !replacement || (strictInt(payload["riskAcknowledgmentVersion"]) == 1 && strictBool(payload["userConfirmed"]) == true),
                   let kind = payload["kind"] as? String, !kind.isEmpty, kind.utf8.count <= 128,
                   let operationTarget = payload["target"] as? String, operationTarget.utf8.count <= 4096,
                   let session = payload["session"] as? String, canonicalSecretToken(session) else { return false }
@@ -668,7 +675,8 @@ enum V3WireContract {
         case "recoveryDiscardUnreadable":
             return Set(payload.keys) == Set(["userConfirmed"]) && strictBool(payload["userConfirmed"]) == true
         case "refreshAdmissionEnd":
-            return Set(payload.keys) == Set(["state"]) &&
+            return Set(payload.keys) == Set(["state", "admissionID"]) &&
+                canonicalSecretToken(payload["admissionID"]) &&
                 ["completed", "failed", "notDispatched"].contains(payload["state"] as? String ?? "")
         case "opCancel":
             return Set(payload.keys) == Set(["knownStarted"]) &&
@@ -715,6 +723,7 @@ enum V3WireContract {
 
     private static func acceptsOperationTarget(kind: String, target: String) -> Bool {
         switch kind {
+        case "legacyReplacement": return canonicalSecretToken(target)
         case "installSharedIPA":
             return canonicalLowercaseFileToken(target)
         case "installURL":
@@ -960,6 +969,7 @@ enum V3ServiceReadinessReply: Equatable {
     // executable vocabulary-parity harness verifies every typed cause and
     // source step is accepted here while unknown values remain rejected.
     static let knownSafeCauseValues: Set<String> = [
+        "databaseLayoutBlocked", "databaseLayoutConflict", "databaseAppGroupUnavailable", "databasePersistenceFailed", "databaseStartupFailed", "databaseHostBundleUnavailable", "databaseHostProfileUnavailable", "databaseModelUnrecognized", "databaseMigrationPathUnavailable", "databaseMigrationFailed", "databaseSaveFailed",
         "networkConnectionLost", "networkTimedOut", "networkUnavailable",
         "anisetteServerUnavailable", "anisetteServerRejected", "anisetteRequestTimedOut",
         "anisetteRateLimited", "anisetteInvalidResponse", "anisetteUnknownFailure",
@@ -1045,6 +1055,12 @@ enum V3ServiceReadinessReply: Equatable {
                 // The typed failure boundary validates the fixed keys
                 // and values before any diagnostic publication.
                 failure.signingContext = fields
+            }
+            if ["databaseLayoutBlocked", "databaseLayoutConflict", "databaseAppGroupUnavailable",
+                "databasePersistenceFailed", "databaseStartupFailed", "databaseHostBundleUnavailable", "databaseHostProfileUnavailable", "databaseModelUnrecognized", "databaseMigrationPathUnavailable", "databaseMigrationFailed", "databaseSaveFailed"].contains(failure.safeCause ?? "") {
+                guard ["snapshot", "status"].contains(failure.operation),
+                      failure.stage == "serviceReadiness", failure.code == "failed",
+                      failure.retryable == false else { return .invalid }
             }
             if ["snapshot", "status"].contains(failure.operation) && failure.stage == "serviceReadiness" &&
                failure.code == "notReady" && failure.retryable == true {
@@ -1600,11 +1616,51 @@ final class V3AuthIdentityStampState: @unchecked Sendable {
         lock.unlock()
     }
 
+    func beginTransition(ifCurrent capturedStamp: String) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard transitionDepth == 0, processNonce + ":\(revision)" == capturedStamp else { return false }
+        revision &+= 1
+        transitionDepth += 1
+        return true
+    }
+
+    // Only owned ODA uses this additive reservation token. Legacy transition APIs remain unchanged.
+    func beginOwnedTransition(ifCurrent capturedStamp: String) -> String? {
+        lock.lock(); defer { lock.unlock() }
+        guard transitionDepth == 0, processNonce + ":\(revision)" == capturedStamp else { return nil }
+        revision &+= 1; transitionDepth += 1
+        return processNonce + ":\(revision)"
+    }
+    func commitDuringOwnedTransition(_ reservedStamp: String, commit: () throws -> Void) rethrows -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        guard transitionDepth == 1, processNonce + ":\(revision)" == reservedStamp else { return false }
+        // Lock order: context -> identity -> shared Keychain transaction. The
+        // snapshot-CAS writer never calls back into identity/context and never suspends.
+        try commit()
+        return true
+    }
+    func completeOwnedTransition(_ reservedStamp: String) -> String? {
+        lock.lock(); defer { lock.unlock() }
+        let owned = transitionDepth == 1 && processNonce + ":\(revision)" == reservedStamp
+        revision &+= 1
+        if transitionDepth > 0 { transitionDepth -= 1 }
+        return owned ? processNonce + ":\(revision)" : nil
+    }
+
     func completeTransition() {
         lock.lock()
         revision &+= 1
         if transitionDepth > 0 { transitionDepth -= 1 }
         lock.unlock()
+    }
+
+    func completeTransitionReturningStamp() -> String {
+        lock.lock()
+        defer { lock.unlock() }
+        revision &+= 1
+        if transitionDepth > 0 { transitionDepth -= 1 }
+        return processNonce + ":\(revision)"
     }
 
     func advanceGeneration() {
@@ -2660,7 +2716,7 @@ struct V3OperationRecoveryRecord: Equatable {
 
     static let allowedKinds: Set<String> = [
         "install", "installURL", "installSharedIPA", "update", "refreshApp",
-        "activate", "deactivate", "remove", "delete", "backup", "restore", "refreshAll"
+        "activate", "deactivate", "remove", "delete", "backup", "restore", "refreshAll", "legacyReplacement"
     ]
 
     init?(sessionID: String, kind: String, phase: Phase, stagedIPAToken: String? = nil) {
@@ -6647,7 +6703,12 @@ struct V3RefreshAdmissionLease {
     private(set) var expiresAt: Date?
     private(set) var ownerLost = false
 
+    // A retained run still fences new mutations after its owner is lost.
     var isActive: Bool { runID != nil }
+    // Snapshot activity must describe a live owner, not a durable recovery hold.
+    // Otherwise a restarted host cannot accept the very snapshot needed to
+    // present and explicitly reconcile an interrupted refresh.
+    var hasLiveOwner: Bool { isActive && !ownerLost }
 
     mutating func expire(now: Date = Date()) -> Bool {
         guard let expiresAt, expiresAt <= now, !ownerLost else { return false }
@@ -6816,6 +6877,51 @@ enum V3SharedKeychainAccessGroupPolicy {
             return nil
         }
         return "\(prefix).com.kdt.livecontainer.shared"
+    }
+}
+
+// V3_REFRESH_EXECUTION_GATE_V1: one in-process execution owner across the
+// external AppIntent and the admitted host XPC path. MainActor owns this value.
+struct V3RefreshExecutionTicket: Equatable, Sendable {
+    let id: UUID
+    let hostRunID: String?
+    let hostAdmissionID: String?
+}
+
+struct V3RefreshExecutionGate {
+    private(set) var current: V3RefreshExecutionTicket?
+    private var consumedHostAdmissionID: String?
+    private var consumedHostRunID: String?
+    var isActive: Bool { current != nil }
+    var isExternalActive: Bool { current != nil && current?.hostRunID == nil }
+
+    mutating func acquire(hostRunID: String?, hostAdmissionID: String? = nil, hostLeaseActive: Bool) -> V3RefreshExecutionTicket? {
+        guard current == nil else { return nil }
+        if let hostRunID {
+            guard hostLeaseActive, UUID(uuidString: hostRunID)?.uuidString == hostRunID,
+                  let hostAdmissionID, UUID(uuidString: hostAdmissionID)?.uuidString == hostAdmissionID,
+                  consumedHostAdmissionID != hostAdmissionID else { return nil }
+        } else {
+            guard !hostLeaseActive, hostAdmissionID == nil else { return nil }
+        }
+        let ticket = V3RefreshExecutionTicket(id: UUID(), hostRunID: hostRunID, hostAdmissionID: hostAdmissionID)
+        current = ticket
+        if let hostAdmissionID {
+            consumedHostAdmissionID = hostAdmissionID
+            consumedHostRunID = hostRunID
+        }
+        return ticket
+    }
+
+    func hasDispatched(hostRunID: String, hostAdmissionID: String) -> Bool {
+        consumedHostAdmissionID == hostAdmissionID && consumedHostRunID == hostRunID
+    }
+
+    func owns(_ ticket: V3RefreshExecutionTicket) -> Bool { current == ticket }
+
+    mutating func release(_ ticket: V3RefreshExecutionTicket) {
+        guard current == ticket else { return }
+        current = nil
     }
 }
 import Foundation
@@ -9316,6 +9422,160 @@ final class V3SideStoreService: NSObject {
     private var pendingCancellationReplyReservations: Set<String> = []
     var mutationID: String?
     private var refreshAdmission = V3RefreshAdmissionLease()
+    private var refreshExecutionGate = V3RefreshExecutionGate()
+
+    // Cancellation of the short admission request is not proof that the
+    // independently dispatched device operation has stopped.
+    private func releaseUnstartedRefreshAdmission(requestID: String) -> Bool {
+        guard refreshAdmission.requestID == requestID,
+              let runID = refreshAdmission.runID,
+              !refreshExecutionGate.isActive,
+              !refreshExecutionGate.hasDispatched(hostRunID: runID, hostAdmissionID: requestID),
+              (try? V3OperationRecoveryJournal.clearPreparedRefreshAdmissionAfterRequestCancellation(
+                  runID: runID)) == true else { return false }
+        return refreshAdmission.release(requestID: requestID)
+    }
+
+    private func hostRefreshDefaults(for runID: String) throws -> UserDefaults {
+        _ = refreshAdmission.expire()
+        let defaults = try V3SharedAppGroup.requireSharedUserDefaults()
+        let journal = try V3OperationRecoveryJournal.current()
+        let activeRunID = defaults.string(forKey: "liveContainerAutoRefreshActiveRunID")
+        let direct = defaults.dictionary(forKey: V3DirectRefreshRunClaimPolicy.defaultsKey)
+        let directOwned = direct?["run_id"] as? String == runID &&
+            V3DirectRefreshRunClaimPolicy.isActive(runID: runID, deadline: direct?["deadline"] as? Date)
+        guard UUID(uuidString: runID)?.uuidString == runID,
+              (refreshAdmission.isActive && !refreshAdmission.ownerLost), refreshAdmission.owns(runID),
+              defaults.string(forKey: "liveContainerAutoRefreshExpectedRunID") == runID,
+              activeRunID == runID || (activeRunID == nil && directOwned),
+              journal?.kind == "refreshAll", journal?.sessionID == runID else {
+            throw CombinedFailure(operation: "refresh", stage: .serviceReadiness,
+                code: .staleResult, id: runID, retryable: false, safeCause: .staleRefreshAttempt)
+        }
+        return defaults
+    }
+
+    func beginExternalRefreshExecution() throws -> V3RefreshExecutionTicket {
+        // External refresh is a mutation, not a recovery-control operation.
+        // Any unresolved journal record (including directMutation) blocks it.
+        let journal = try V3OperationRecoveryJournal.currentState()
+        guard journal == nil,
+              mutationID == nil,
+              !V3HeadlessRuntime.shared.auth.hasActiveSession,
+              V3HeadlessRuntime.shared.operations.activeMutationID == nil,
+              let ticket = refreshExecutionGate.acquire(hostRunID: nil,
+                  hostLeaseActive: refreshAdmission.isActive) else {
+            throw CombinedFailure(operation: "refresh", stage: .serviceReadiness,
+                code: .busy, id: UUID().uuidString, retryable: false, safeCause: .operationInProgress)
+        }
+        return ticket
+    }
+
+    func validateRefreshExecution(_ ticket: V3RefreshExecutionTicket) throws {
+        guard refreshExecutionGate.owns(ticket) else {
+            throw CombinedFailure(operation: "refresh", stage: .serviceReadiness,
+                code: .staleResult, id: ticket.hostRunID ?? ticket.id.uuidString,
+                retryable: false, safeCause: .staleRefreshAttempt)
+        }
+        if let runID = ticket.hostRunID {
+            guard refreshAdmission.requestID == ticket.hostAdmissionID else {
+                throw CombinedFailure(operation: "refresh", stage: .serviceReadiness,
+                    code: .staleResult, id: runID, retryable: false, safeCause: .staleRefreshAttempt)
+            }
+            _ = try hostRefreshDefaults(for: runID)
+        } else {
+            guard !refreshAdmission.isActive else {
+                throw CombinedFailure(operation: "refresh", stage: .serviceReadiness,
+                    code: .busy, id: ticket.id.uuidString, retryable: false,
+                    safeCause: .operationInProgress)
+            }
+        }
+    }
+
+    func endRefreshExecution(_ ticket: V3RefreshExecutionTicket) {
+        refreshExecutionGate.release(ticket)
+    }
+
+    // Invoked only through the existing host-to-service XPC refresh method.
+    // The explicit run must already own the admission lease and journal.
+    // This does not use LNAction, AppIntent execution or foreground continuation.
+    @objc(refreshForHost:admissionID:progress:completion:)
+    nonisolated static func refreshForHost(_ runID: String, admissionID: String,
+        progress: @escaping (Double) -> Void,
+        completion: @escaping (String?, Data?) -> Void) {
+        Task { @MainActor in
+            await shared.performHostRefresh(runID: runID, admissionID: admissionID, progress: progress, completion: completion)
+        }
+    }
+
+    private func refreshVerificationPayload(runID: String) -> Data? {
+        guard let defaults = V3SharedAppGroup.sharedUserDefaults(),
+              defaults.string(forKey: "liveContainerAutoRefreshExpectedRunID") == runID else { return nil }
+        var raw: [String: Any] = [:]
+        for key in ["liveContainerAutoRefreshVerification", "liveContainerAutoRefreshHostHandoff",
+                    "liveContainerAutoRefreshHostHandoffRunID", "liveContainerAutoRefreshHostHandoffStartedAt",
+                    "liveContainerAutoRefreshHostPreviousExpiration"] {
+            if let value = defaults.object(forKey: key) { raw[key] = value }
+        }
+        let payload = CombinedVerification.sanitized(raw, runID: runID)
+        guard let data = try? PropertyListSerialization.data(fromPropertyList: payload,
+                    format: .binary, options: 0), data.count <= 262144 else { return nil }
+        return data
+    }
+
+    private func performHostRefresh(runID: String, admissionID: String, progress: @escaping (Double) -> Void,
+                                    completion: @escaping (String?, Data?) -> Void) async {
+        // Duplicate dispatch is not a second logical operation. In particular,
+        // never send a busy callback that could terminate its still-live owner.
+        if refreshExecutionGate.hasDispatched(hostRunID: runID, hostAdmissionID: admissionID) { return }
+        var acquired: V3RefreshExecutionTicket?
+        var observation: NSKeyValueObservation?
+        var failure: CombinedFailure?
+        do {
+            guard #available(iOS 17.0, tvOS 17.0, *) else {
+                throw CombinedFailure(operation: "refresh", stage: .serviceReadiness,
+                    code: .unavailable, id: runID, retryable: false)
+            }
+            guard UUID(uuidString: admissionID)?.uuidString == admissionID,
+                  refreshAdmission.requestID == admissionID else {
+                throw CombinedFailure(operation: "refresh", stage: .serviceReadiness,
+                    code: .staleResult, id: runID, retryable: false, safeCause: .staleRefreshAttempt)
+            }
+            let defaults = try hostRefreshDefaults(for: runID)
+            guard let ticket = refreshExecutionGate.acquire(hostRunID: runID,
+                    hostAdmissionID: admissionID, hostLeaseActive: (refreshAdmission.isActive && !refreshAdmission.ownerLost)) else {
+                throw CombinedFailure(operation: "refresh", stage: .serviceReadiness,
+                    code: .busy, id: runID, retryable: false, safeCause: .operationInProgress)
+            }
+            acquired = ticket
+            // Clear only after this explicit invocation owns the run. Never
+            // stamp a delayed request over a newer host's expected run.
+            defaults.removeObject(forKey: "liveContainerAutoRefreshVerification")
+            defaults.removeObject(forKey: "liveContainerAutoRefreshHostHandoff")
+            defaults.removeObject(forKey: "liveContainerAutoRefreshHostHandoffRunID")
+            let parentProgress = Progress(totalUnitCount: 1)
+            observation = parentProgress.observe(\.fractionCompleted, options: [.new]) { value, _ in
+                let fraction = value.fractionCompleted
+                if fraction.isFinite { progress(max(0, min(1, fraction))) }
+            }
+            print("[V3_REFRESH_EXECUTION] route=direct_host phase=started")
+            try await V3RefreshIntentBackend.run(presentsNotifications: false,
+                progress: parentProgress, ticket: ticket)
+            try validateRefreshExecution(ticket)
+            print("[V3_REFRESH_EXECUTION] route=direct_host phase=pipelineCompleted")
+        } catch {
+            failure = CombinedFailure.capture(V3HeadlessPairingFailure.tagIfInvalidPairing(error),
+                operation: "refresh", stage: .command, id: runID)
+            print("[V3_REFRESH_EXECUTION] route=direct_host phase=pipelineThrew")
+        }
+        observation?.invalidate()
+        // Capture exact-run immutable bytes before releasing the execution slot.
+        // Admission failures have no producer result and must not borrow one.
+        let payload = acquired == nil ? nil : refreshVerificationPayload(runID: runID)
+        if let acquired { endRefreshExecution(acquired) }
+        completion(failure?.encodedString, payload)
+    }
+
     private var pendingRefreshAdmissionRequests: Set<String> = []
     private var pendingAuthStartSessions: [String: String] = [:]
     private var knownSourcesUpdateTask: Task<Void, Error>?
@@ -9401,10 +9661,7 @@ final class V3SideStoreService: NSObject {
             }
             var cancellationReply: [String: Any] = ["id": id, "version": 1, "ok": true]
             if isPendingRefreshAdmission {
-                let refreshRunID = refreshAdmission.runID
-                if refreshAdmission.release(requestID: target), let refreshRunID,
-                   (try? V3OperationRecoveryJournal.clearPreparedRefreshAdmissionAfterRequestCancellation(
-                    runID: refreshRunID)) == true {
+                if releaseUnstartedRefreshAdmission(requestID: target) {
                     cancellationReply["refreshAdmissionReleased"] = true
                 }
             }
@@ -9424,6 +9681,38 @@ final class V3SideStoreService: NSObject {
                 : CombinedFailure(operation: operation, stage: .command, code: .busy, id: id,
                                   retryable: true, safeCause: .operationInProgress)
             var response: [String: Any] = ["version": 1, "id": id, "error": "busy", "failure": failure.wire]
+            reply(encode(response, operation: operation))
+            return
+        }
+        // V3_BOOTSTRAP_READINESS_DIAGNOSTICS_V1: after strict validation and
+        // replay/cancel checks, before auth, journal, context, or mutation access.
+        // Only finite enum-derived in-memory startup records cross this boundary.
+        if !DatabaseManager.shared.isStarted {
+            let startup = DatabaseManager.shared.startupOutcome
+            if operation == "logTail" {
+                reply(encode(["version": 1, "id": id, "ok": true,
+                              "result": ["tail": startup.logTail]], operation: operation))
+                return
+            }
+            if let cause = startup.failure,
+               let safeCause = CombinedFailure.SafeCause(rawValue: cause.rawValue) {
+                let failure = CombinedFailure(operation: operation, stage: .serviceReadiness,
+                    code: .failed, id: id, retryable: false, safeCause: safeCause)
+                var response: [String: Any] = ["version": 1, "id": id,
+                    "error": "startupFailed", "failure": failure.wire]
+                if !V3WireContract.readOperations.contains(operation) {
+                    response["operationNotDispatched"] = true
+                }
+                reply(encode(response, operation: operation))
+                return
+            }
+            let failure = CombinedFailure(operation: operation, stage: .serviceReadiness,
+                code: .notReady, id: id, retryable: operation == "snapshot")
+            var response: [String: Any] = ["version": 1, "id": id, "error": "notReady",
+                "failure": failure.wire]
+            if !V3WireContract.readOperations.contains(operation) {
+                response["operationNotDispatched"] = true
+            }
             reply(encode(response, operation: operation))
             return
         }
@@ -9541,13 +9830,13 @@ final class V3SideStoreService: NSObject {
             authenticationActive: authenticationActive,
             isAuthContinuation: authContinuation,
             responseCapacityAvailable: responseCapacityAvailable,
-            refreshActive: refreshAdmission.isActive,
+            refreshActive: refreshAdmission.isActive || refreshExecutionGate.isActive,
             isRefreshRelease: refreshRelease) else {
             let safeCause = V3ServiceMutationBusyCausePolicy.safeCause(
                 operation: operation,
                 anotherMutationActive: mutationID != nil || operationMutationActive,
                 responseCapacityAvailable: responseCapacityAvailable,
-                refreshActive: refreshAdmission.isActive, refreshRelease: refreshRelease,
+                refreshActive: refreshAdmission.isActive || refreshExecutionGate.isActive, refreshRelease: refreshRelease,
                 authenticationActive: authenticationActive,
                 isAuthContinuation: authContinuation)
             let sourceRemoval = safeCause == .sourceRemoveBusy
@@ -9639,11 +9928,8 @@ final class V3SideStoreService: NSObject {
             } catch {
                 let directNotDispatched = V3DirectMutationRecoveryRecord.isEligible(request: request) &&
                     V3DirectMutationRecoveryLifecycle.clearPreparedAfterFailure(requestID: id)
-                if operation == "refreshAdmissionBegin", error is CancellationError,
-                   let refreshRunID = request["target"] as? String,
-                   refreshAdmission.release(runID: refreshRunID) {
-                    _ = try? V3OperationRecoveryJournal.clearPreparedRefreshAdmissionAfterRequestCancellation(
-                        runID: refreshRunID)
+                if operation == "refreshAdmissionBegin", error is CancellationError {
+                    _ = releaseUnstartedRefreshAdmission(requestID: id)
                 }
                 // Raw framework errors can contain URLs, authentication data or server responses.
                 // Detailed errors remain inside the SideStore process.
@@ -10008,7 +10294,7 @@ final class V3SideStoreService: NSObject {
                     requestID: id,
                     authenticationActive: V3HeadlessRuntime.shared.auth.hasActiveSession,
                     anotherMutationActive: (mutationID != nil && mutationID != id) ||
-                        V3HeadlessRuntime.shared.operations.activeMutationID != nil
+                        V3HeadlessRuntime.shared.operations.activeMutationID != nil || refreshExecutionGate.isActive
                     // This ownership lifetime follows the native refresh timeout,
                     // not the short XPC begin-request deadline.
                     ) else {
@@ -10022,8 +10308,13 @@ final class V3SideStoreService: NSObject {
                 _ = refreshAdmission.release(runID: target)
                 throw ServiceError.busy
             }
-            return ["runID": target, "admitted": true]
+            return ["runID": target, "admissionID": id, "admitted": true]
         case "refreshAdmissionEnd":
+            guard !refreshExecutionGate.isActive else { throw ServiceError.busy }
+            guard let admissionID = payload["admissionID"] as? String,
+                  UUID(uuidString: admissionID)?.uuidString == admissionID else {
+                throw ServiceError.invalidRequest
+            }
             guard let parsed = UUID(uuidString: target), parsed.uuidString == target else {
                 throw ServiceError.invalidRequest
             }
@@ -10036,19 +10327,22 @@ final class V3SideStoreService: NSObject {
             catch { throw ServiceError.busy }
             guard let recovery else {
                 guard !refreshAdmission.isActive else { throw ServiceError.busy }
-                return ["runID": target, "released": true, "alreadyReleased": true]
+                return ["runID": target, "admissionID": admissionID, "released": true, "alreadyReleased": true]
             }
-            guard recovery.kind == "refreshAll", recovery.sessionID == target,
+            guard refreshAdmission.requestID == admissionID,
+                  refreshAdmission.owns(target),
+                  recovery.kind == "refreshAll", recovery.sessionID == target,
                   try V3OperationRecoveryJournal.settleRefreshAdmission(runID: target,
                     terminalState: terminalState, terminalConfirmed: true) else {
                 throw ServiceError.notFound
             }
             _ = refreshAdmission.release(runID: target)
-            return ["runID": target, "released": true]
+            return ["runID": target, "admissionID": admissionID, "released": true]
         case "refreshAdmissionReconcile":
+            guard !refreshExecutionGate.isActive else { throw ServiceError.busy }
             guard let parsed = UUID(uuidString: target), parsed.uuidString == target,
                   V3WireContract.strictBool(payload["userConfirmed"]) == true,
-                  refreshAdmission.ownerLost else {
+                  refreshAdmission.ownerLost, refreshAdmission.owns(target) else {
                 throw ServiceError.invalidRequest
             }
             do {
@@ -10234,12 +10528,16 @@ final class V3SideStoreService: NSObject {
             guard await V3HeadlessRuntime.shared.auth.cancelAndWait(id: target) else { throw ServiceError.invalidRequest }
             guard let reply = V3HeadlessRuntime.shared.auth.poll(id: target) else { throw ServiceError.invalidRequest }
             return reply
+        case "legacyReplacementPrepare":
+            guard let runID = payload["runID"] as? String, let requestID = payload["requestID"] as? String else { throw ServiceError.invalidRequest }
+            return V3LegacyReplacementAssessments.shared.prepare(target: target, runID: runID, requestID: requestID)
         case "opRecoveryPrepare":
             guard let kind = payload["kind"] as? String,
                   let session = payload["session"] as? String,
                   let operationTarget = payload["target"] as? String else {
                 throw ServiceError.invalidRequest
             }
+            if kind == "legacyReplacement" { try V3LegacyReplacementAssessments.shared.reserve(operationTarget, session: session) }
             let stagedIPAToken = kind == "installSharedIPA" ? operationTarget : nil
             do {
                 guard try V3OperationRecoveryJournal.reserve(sessionID: session, kind: kind,
@@ -10247,6 +10545,7 @@ final class V3SideStoreService: NSObject {
             } catch { throw ServiceError.busy }
             return ["session": session, "kind": kind, "phase": "prepared"]
         case "recoveryDiscardUnreadable":
+            guard !refreshExecutionGate.isActive else { throw ServiceError.busy }
             guard target.isEmpty, V3WireContract.strictBool(payload["userConfirmed"]) == true else {
                 throw ServiceError.invalidRequest
             }
@@ -10285,6 +10584,7 @@ final class V3SideStoreService: NSObject {
             } else {
                 value = nil
             }
+            if kind == "legacyReplacement", !V3LegacyReplacementPolicy.consent(payload["riskAcknowledgmentVersion"], confirmed: payload["userConfirmed"]) { throw ServiceError.invalidRequest }
             let opTarget = payload["target"] as? String ?? target
             let stagedIPAToken = kind == "installSharedIPA" ? opTarget : nil
             do {
@@ -10790,8 +11090,14 @@ final class V3SideStoreService: NSObject {
             operationRecovery = nil; recoveryJournalUnreadable = true
             recoveryStorageFailure = V3RecoveryStorageFailure(.readFailure, underlying: error)
         }
+        // Restore before deriving snapshot facts, including callers that did
+        // not arrive through the normal readiness request admission path.
+        if let operationRecovery, operationRecovery.kind == "refreshAll",
+           !refreshAdmission.owns(operationRecovery.sessionID) {
+            _ = refreshAdmission.restoreLost(runID: operationRecovery.sessionID)
+        }
         let activeMutation = mutationID != nil || activeAuthenticationSessionID != nil ||
-            V3HeadlessRuntime.shared.operations.activeMutationID != nil || refreshAdmission.isActive
+            V3HeadlessRuntime.shared.operations.activeMutationID != nil || refreshAdmission.hasLiveOwner || refreshExecutionGate.isActive
         let provisioningState = V3HeadlessRuntime.shared.auth.provisioningCompletion.status(
             owner: credentialAppleID, identityStamp: identityStampAtStart, identityStable: identityReadStable,
             activeAccountPresent: activeAccount != nil, activeTeamPresent: team != nil,
@@ -10805,7 +11111,7 @@ final class V3SideStoreService: NSObject {
             V3HeadlessRuntime.shared.auth.canReauthenticateProvisioning()
         var response: [String: Any] = ["updatedAt": Date(), "busy": mutationID != nil ||
                     activeAuthenticationSessionID != nil ||
-                    V3HeadlessRuntime.shared.operations.activeMutationID != nil || refreshAdmission.isActive ||
+                    V3HeadlessRuntime.shared.operations.activeMutationID != nil || refreshAdmission.isActive || refreshExecutionGate.isActive ||
                     operationRecovery != nil || directRecoveryRecord != nil || recoveryJournalUnreadable,
                  "activeMutation": activeMutation,
                  "recoveryHold": operationRecovery != nil || directRecoveryRecord != nil || recoveryJournalUnreadable,
@@ -10867,10 +11173,6 @@ final class V3SideStoreService: NSObject {
         }
         if let directRecoveryRecord {
             response["directRecovery"] = safeDirectRecovery(directRecoveryRecord)
-        }
-        if let operationRecovery, operationRecovery.kind == "refreshAll",
-           !refreshAdmission.owns(operationRecovery.sessionID) {
-            _ = refreshAdmission.restoreLost(runID: operationRecovery.sessionID)
         }
         if let operationRecovery, operationRecovery.kind == "refreshAll",
            refreshAdmission.ownerLost {
@@ -11111,6 +11413,7 @@ enum V3PromptSelectionPolicy {
     enum Extensions {
         case keepAll
         case keepAllMainProfile
+        case keepAllValidatedReuseMain
         case removeAll
         case remove(Set<String>)
     }
@@ -11159,6 +11462,7 @@ enum V3PromptSelectionPolicy {
         switch choice {
         case "keepAll": return .keepAll
         case "keepAllMainProfile": return .keepAllMainProfile
+        case "keepAllValidatedReuseMain": return .keepAllValidatedReuseMain
         case "removeAll": return .removeAll
         case "selected":
             return .remove(try rawValues(from: submittedOptionIDs, prefix: "remove:",
@@ -11263,6 +11567,11 @@ func v3AccountOperationFailure(_ error: Error, step: CombinedFailure.SourceStep)
     if let remoteKind = V3AccountOperationError.remoteIdentityKind(domain: (error as NSError).domain, code: (error as NSError).code) { kind = remoteKind }
     else if error is LCAnisettePairError { kind = .anisetteIdentityStateInvalid }
     else if error is V3AccountDatabaseOutcomeUnknownError { kind = .persistenceOutcomeUnknown }
+    else if error is OwnedODAInitialProviderRejection {
+        kind = .sideSignServerReportedError
+        serverCode = OwnedODAInitialProviderRejection.serverCode
+        httpStatus = 200
+    }
     else if let server = error as? ServerError {
         switch server {
         case .underlyingError(let code, _): kind = .sideSignServerReportedError; serverCode = code
@@ -11716,6 +12025,7 @@ final class V3AuthCenter {
         var reauthenticationAppleID: String?
         var reauthenticationIdentityStamp: String?
         var finishPendingCertificateActivation = false
+        var diagnosticProviderResults: [[String: String]] = []
     }
 
     // Privacy-safe record of a finished-but-incomplete provisioning attempt, so
@@ -12130,6 +12440,14 @@ final class V3AuthCenter {
     }
 
     func poll(id: String) -> [String: Any]? {
+        guard var response = pollAuthenticationState(id: id) else { return nil }
+        if let rows = sessions[id]?.diagnosticProviderResults, !rows.isEmpty {
+            response["diagnosticProviderResults"] = rows
+        }
+        return response
+    }
+
+    private func pollAuthenticationState(id: String) -> [String: Any]? {
         cleanupSessions()
         guard let session = sessions[id] else {
             if cancelledBeforeBegin.contains(id) {
@@ -12171,6 +12489,16 @@ final class V3AuthCenter {
             return pending
         }
         guard session.prompt?["id"] as? String == promptID else { return nil }
+        if answer["diagnosticProviderSequence"] != nil || answer["diagnosticProviderOrder"] != nil {
+            guard session.mode == .interactive, answer["anisetteProvider"] == nil,
+                  let offered = V3DiagnosticProviderPlan.offered(
+                    kind: session.prompt?["kind"] as? String ?? "",
+                    capability: session.prompt?["diagnosticProviderSequence"] as? String,
+                    providers: session.prompt?["diagnosticProviders"] as? [String]),
+                  answer["diagnosticProviderSequence"] == V3DiagnosticProviderPlan.capability,
+                  let raw = answer["diagnosticProviderOrder"],
+                  offered.selecting(raw.components(separatedBy: ",")) != nil else { return nil }
+        }
         if let provider = answer["anisetteProvider"] {
             guard provider == "remoteMac",
                   session.prompt?["kind"] as? String == "credentials",
@@ -12361,6 +12689,30 @@ final class V3HeadlessAuthHandler: SignInHandler, AnisetteServerHandler {
     let sessionID: String
     // Nil means no credentials have been submitted. Both false and true are final.
     private var remoteMacAnisetteSelection: Bool?
+    private(set) var diagnosticProviderPlan: V3DiagnosticProviderPlan?
+    private var diagnosticOwnedODASource: String?
+    func ownedODASourceForAttempt() throws -> String {
+        guard diagnosticProviderPlan?.providers.contains(.onDevice) == true,
+              let captured = diagnosticOwnedODASource,
+              V3OwnedODASourceEligibility.selectionMatches(captured: captured,
+                current: UserDefaults.standard.menuAnisetteList) else { throw V3DiagnosticSequenceStopped() }
+        return captured
+    }
+    private var diagnosticAttemptClock: V3DiagnosticAttemptClock?
+    func setDiagnosticAttemptClock(_ clock: V3DiagnosticAttemptClock?) { diagnosticAttemptClock = clock }
+    func recordDiagnosticProvider(_ provider: V3DiagnosticProvider, outcome: String) {
+        guard let center = try? center(), center.ownsActiveSession(sessionID) else { return }
+        let allowed = ["working", "succeeded", "providerUnavailable", "transientNetwork", "timedOut", "cleanupPending", "stopped"]
+        guard allowed.contains(outcome) else { return }
+        var rows = center.sessions[sessionID]?.diagnosticProviderResults ?? []
+        if let index = rows.firstIndex(where: { $0["provider"] == provider.rawValue }) {
+            rows[index] = ["provider": provider.rawValue, "outcome": outcome]
+        } else if rows.count < V3DiagnosticProviderPlan.maximumProviders {
+            rows.append(["provider": provider.rawValue, "outcome": outcome])
+        }
+        center.sessions[sessionID]?.diagnosticProviderResults = rows
+        center.sessions[sessionID]?.revision += 1
+    }
     init(sessionID: String) { self.sessionID = sessionID }
 
     func remoteMacAnisetteSelected() throws -> Bool {
@@ -12383,6 +12735,18 @@ final class V3HeadlessAuthHandler: SignInHandler, AnisetteServerHandler {
                               fields: fields, options: options, destructive: destructive)
         if offersRemoteMacAnisette && kind == "credentials" {
             promptValue["remoteMacAnisette"] = "submit-v2"
+            promptValue["diagnosticProviderSequence"] = V3DiagnosticProviderPlan.capability
+            let configuredSource = UserDefaults.standard.menuAnisetteList
+            let ownedEligibility = V3OwnedODASourceEligibility.evaluate(
+                configuredSource: configuredSource, defaultSource: AnisetteServersManager.defaultSource,
+                ownedLifecycleQualified: V3OwnedODASourceEligibility.ownedLifecycleQualified,
+                hasBuiltInStorage: OnDeviceAnisetteManager.shared.baseAnisetteDirectory != nil)
+            diagnosticOwnedODASource = ownedEligibility.mayAttempt ? configuredSource : nil
+            var providers = ["remoteMac"]
+            if ownedEligibility.mayAttempt { providers.append("onDevice") }
+            if !UserDefaults.standard.useOnDeviceAnisette { providers.append("remoteServer") }
+            promptValue["diagnosticProviders"] = providers
+            promptValue["diagnosticOnDeviceSource"] = ownedEligibility.rawValue
         }
         let prompt = promptValue
         guard let promptID = prompt["id"] as? String else { throw CancellationError() }
@@ -12414,6 +12778,15 @@ final class V3HeadlessAuthHandler: SignInHandler, AnisetteServerHandler {
                                    offersRemoteMacAnisette: offersRemote)
         guard let appleID = answer["appleID"], !appleID.isEmpty,
               let password = answer["password"], !password.isEmpty else { throw CancellationError() }
+        if answer["diagnosticProviderSequence"] != nil || answer["diagnosticProviderOrder"] != nil {
+            guard offersRemote, answer["anisetteProvider"] == nil,
+                  answer["diagnosticProviderSequence"] == V3DiagnosticProviderPlan.capability,
+                  let raw = answer["diagnosticProviderOrder"],
+                  let plan = V3DiagnosticProviderPlan(raw.components(separatedBy: ",")) else {
+                throw ILoaderRemoteError.consentRequired
+            }
+            diagnosticProviderPlan = plan
+        }
         if let provider = answer["anisetteProvider"] {
             guard offersRemote, provider == "remoteMac" else { throw ILoaderRemoteError.consentRequired }
         }
@@ -12425,6 +12798,19 @@ final class V3HeadlessAuthHandler: SignInHandler, AnisetteServerHandler {
     }
 
     func verificationCode(for request: TwoFactorRequest) async throws -> TwoFactorResponse {
+        let clock = diagnosticAttemptClock
+        await clock?.beginUserInput()
+        do {
+            let result = try await diagnosticVerificationCode(for: request)
+            await clock?.endUserInput()
+            return result
+        } catch {
+            await clock?.endUserInput()
+            throw error
+        }
+    }
+
+    private func diagnosticVerificationCode(for request: TwoFactorRequest) async throws -> TwoFactorResponse {
         switch request {
         case .selectDeliveryMethod(let preferredMode, let phoneNumbers):
             _ = preferredMode
@@ -12541,13 +12927,19 @@ final class V3HeadlessAuthHandler: SignInHandler, AnisetteServerHandler {
         // reaches the host over the same command channel, so it travels in the
         // field value. `openableURL` re-validates it before anything opens it.
         let fields = [V3AuthRepairURLPolicy.promptField(url: url.absoluteString)]
+        let clock = diagnosticAttemptClock
+        await clock?.beginUserInput()
         do {
             let answer = try await ask(kind: "accountRepair", title: "Account Attention Needed",
                                        message: V3AuthRepairURLPolicy.safeMessage,
                                        fields: fields,
                                        options: [["id": "proceed", "label": "Continue"], ["id": "cancel", "label": "Cancel"]])
+            await clock?.endUserInput()
             return answer["choice"] == "proceed" ? .proceed : .cancel
-        } catch { return .cancel }
+        } catch {
+            await clock?.endUserInput()
+            return .cancel
+        }
     }
 
     func handleSignInResult(_ result: Result<(ALTAccount, ALTAppleAPISession), Error>) async {
@@ -12714,7 +13106,15 @@ final class V3HeadlessPipelineHandler: PipelineExecutionHandler, PreflightChecks
     EntitlementsReviewHandler, ExtensionRemovalHandler, UnsupportedVersionHandler,
     InstallAppHandler, UserCustomizationHandler {
     let sessionID: String
-    init(sessionID: String) { self.sessionID = sessionID }
+    let legacyReplacementBinding: V3LegacyReplacementBinding?
+    private let replacementAdmission: (@MainActor () throws -> Void)?
+    init(sessionID: String, legacyReplacementBinding: V3LegacyReplacementBinding? = nil,
+         replacementAdmission: (@MainActor () throws -> Void)? = nil) {
+        self.sessionID = sessionID
+        self.legacyReplacementBinding = legacyReplacementBinding
+        self.replacementAdmission = replacementAdmission
+    }
+    func validateLegacyReplacementAdmission() async throws { try replacementAdmission?() }
 
     var preflightChecksHandler: PreflightChecksHandler { self }
     var entitlementsReviewHandler: EntitlementsReviewHandler { self }
@@ -12764,6 +13164,15 @@ final class V3HeadlessPipelineHandler: PipelineExecutionHandler, PreflightChecks
         guard answer["choice"] == "approve" else { throw CancellationError() }
     }
 
+    func confirmSeparateExtensionProvisioning(reasonCodes: [String], extensionReasonCodes: [String: [String]], extensionCount: Int) async throws -> Bool {
+        let explanation = V3ReuseMainExplanation.fallback(reasonCodes: reasonCodes, extensionReasonCodes: extensionReasonCodes, extensionCount: extensionCount)
+        let answer = try await ask(kind: "extensionSigningFallback", title: "Separate Extension Profiles Required",
+            message: explanation,
+            options: [["id": "separate", "label": "Keep All With Separate Profiles"],
+                      ["id": "cancel", "label": "Cancel"]])
+        return answer["choice"] == "separate"
+    }
+
     func selectAppExtensionsToRemove(appBundle: ALTApplication, localAppExtensions: [ALTApplication],
                                      excessExtensions: Set<ALTApplication>) async throws -> ExtensionRemovalDecision {
         return try await V3ExtensionRemovalPromptPolicy.decide(
@@ -12773,9 +13182,13 @@ final class V3HeadlessPipelineHandler: PipelineExecutionHandler, PreflightChecks
             whenEmpty: .keepAll(useMainProfile: false)
         ) {
             let sorted = appBundle.appExtensions.sorted { $0.bundleIdentifier < $1.bundleIdentifier }
+            let offersValidatedReuse = !appBundle.isAltStoreApp && appBundle.bundleIdentifier != Bundle.Info.activeBundleIdentifier
+            let reuseOption = offersValidatedReuse
+                ? ["id": "keepAllValidatedReuseMain", "label": "Keep All (Experimental ReuseMain)"]
+                : ["id": "keepAllMainProfile", "label": "Keep All (Use Main Profile)"]
             let answer = try await self.ask(kind: "extensions", title: "App Extensions",
-                message: "\(appBundle.bundleIdentifier) contains \(sorted.count) extension(s). Keep them using the main app's profile or register an App ID for each, or choose which to remove.",
-                options: [["id": "keepAllMainProfile", "label": "Keep All (Use Main Profile)"],
+                message: "\(appBundle.bundleIdentifier) contains \(sorted.count) extension(s). Experimental ReuseMain is for ordinary apps only, not host self-install or self-refresh. \(V3ReuseMainExplanation.offer(extensionCount: sorted.count)) Separate profiles require confirmation. Extension behavior still needs device validation. You can also register each extension or choose which to remove.",
+                options: [reuseOption,
                           ["id": "keepAll", "label": "Keep All (Register Each Extension)"]] +
                     sorted.map { ["id": "remove:\($0.bundleIdentifier)", "label": "Remove \($0.bundleIdentifier)"] } +
                     [["id": "removeAll", "label": "Remove All"], ["id": "cancel", "label": "Cancel"]])
@@ -12785,6 +13198,7 @@ final class V3HeadlessPipelineHandler: PipelineExecutionHandler, PreflightChecks
             switch selection {
             case .keepAll: return .keepAll(useMainProfile: false)
             case .keepAllMainProfile: return .keepAll(useMainProfile: true)
+            case .keepAllValidatedReuseMain: return .keepAllValidatedReuseMain
             case .removeAll: return .removeAll
             case .remove(let bundleIDs):
                 let selected = Set(sorted.filter { bundleIDs.contains($0.bundleIdentifier) })
@@ -12869,6 +13283,245 @@ final class V3HeadlessPipelineHandler: PipelineExecutionHandler, PreflightChecks
         case "keep": return .keepOriginal(originalGroup)
         default: throw CancellationError()
         }
+    }
+}
+
+// V3_DIRECT_INSTALL_EVIDENCE_V1: backend settlement does not prove device commitment.
+enum V3DirectInstallEvidencePolicy {
+    static let uncertainMessage = "The installation was requested, but its result could not be confirmed. It will not be repeated automatically."
+    static func applying(_ response: [String: Any], kind: String,
+                         observations: [[String: Any]], operationStarted: Bool) -> [String: Any] {
+        guard operationStarted, ["install", "installURL", "installSharedIPA", "update", "refreshApp", "resign", "activate", "restore", "legacyReplacement"].contains(kind) else { return response }
+        var reply = response
+        func unknown() -> [String: Any] {
+            reply["outcomeUnknown"] = true
+            reply["retryable"] = false
+            reply["renewalVerified"] = false
+            reply.removeValue(forKey: "stopConfirmed")
+            reply["message"] = uncertainMessage
+            return reply
+        }
+        guard observations.count == 1, let value = observations.first,
+              Set(value.keys).isSubset(of: ["version", "mutationDispatched", "installAcknowledged", "profileStore", "renewal", "certificate", "reason"]),
+              let version = value["version"] as? NSNumber, CFGetTypeID(version) != CFBooleanGetTypeID(),
+              ["c", "s", "i", "l", "q", "C", "S", "I", "L", "Q"].contains(String(cString: version.objCType)), version.intValue == 1,
+              let dispatched = V3WireContract.strictBool(value["mutationDispatched"]),
+              let acknowledged = V3WireContract.strictBool(value["installAcknowledged"]),
+              !acknowledged || dispatched,
+              let store = value["profileStore"] as? String, ["matched", "mismatch", "unavailable"].contains(store),
+              let renewal = value["renewal"] as? String, ["extended", "unchanged", "shortened", "unknown"].contains(renewal),
+              let certificate = value["certificate"] as? String, ["valid", "unknown", "invalid"].contains(certificate),
+              store == "matched" || renewal == "unknown",
+              dispatched || (!acknowledged && store == "unavailable" && renewal == "unknown") else { return unknown() }
+        // This is internally produced evidence, copied through a finite scalar boundary.
+        var safe: [String: Any] = ["version": 1, "mutationDispatched": dispatched,
+            "installAcknowledged": acknowledged, "profileStore": store, "renewal": renewal, "certificate": certificate]
+        if let reason = value["reason"] {
+            guard let token = reason as? String,
+                  ["profileAbsent", "profileMismatch", "readbackUnavailable", "baselineUnavailable", "expiryUnchanged", "expiryShortened", "certificateUnknown", "certificateExpired", "certificateRevoked"].contains(token) else { return unknown() }
+            let consistent: Bool
+            switch token {
+            case "profileAbsent", "profileMismatch": consistent = store == "mismatch"
+            case "readbackUnavailable": consistent = store == "unavailable"
+            case "baselineUnavailable": consistent = renewal == "unknown"
+            case "expiryUnchanged": consistent = renewal == "unchanged"
+            case "expiryShortened": consistent = renewal == "shortened"
+            case "certificateUnknown": consistent = certificate == "unknown"
+            case "certificateExpired", "certificateRevoked": consistent = certificate == "invalid"
+            default: consistent = false
+            }
+            guard consistent else { return unknown() }
+            safe["reason"] = token
+        }
+        reply["verification"] = safe
+        reply["mutationDispatched"] = dispatched
+        reply["installAcknowledged"] = acknowledged
+        reply["renewalVerified"] = acknowledged && store == "matched" && renewal == "extended" && certificate == "valid"
+        guard dispatched else { return response["state"] as? String == "completed" ? unknown() : reply }
+        reply["retryable"] = false
+        guard acknowledged, response["state"] as? String == "completed" else { return unknown() }
+        return reply
+    }
+}
+
+// V3_LEGACY_REPLACEMENT_V1: recorded identity constrains an explicitly consented
+// replacement. It is NOT proof of current installed entitlements or data access.
+struct V3LegacyReplacementBinding: Sendable, Equatable {
+    let originalBundleID: String
+    let resignedBundleID: String
+    let customBundleID: String?
+    let teamID: String
+    let certificateSerial: String
+    let certificateDER: Data
+    let sourceFingerprint: String
+    let sourceTreeDigest: String
+    let extensionIdentities: [String: String]
+    let recordDigest: String
+}
+
+enum V3LegacyReplacementPolicy {
+    enum Refusal: String, Error {
+        case notEligible, busy, sourceUnavailable, sourceChanged, identityUnavailable
+        case identityMismatch, certificateUnavailable, certificateMismatch, staleAssessment
+    }
+    static func canonical(_ value: String) -> Bool { UUID(uuidString: value)?.uuidString == value }
+    static func integer(_ value: Any?, equals expected: Int) -> Bool {
+        guard let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(),
+              ["c", "s", "i", "l", "q", "C", "S", "I", "L", "Q"].contains(String(cString: number.objCType)) else { return false }
+        return number.intValue == expected
+    }
+    static func consent(_ value: Any?, confirmed: Any?) -> Bool {
+        integer(value, equals: 1) && V3WireContract.strictBool(confirmed) == true
+    }
+    static func eligible(manifest: [String: Any], ledger: [String: Any], runID: String,
+                         requestID: String, bundleID: String) -> Bool {
+        guard canonical(runID), canonical(requestID), ledger["run_id"] as? String == runID,
+              ledger["request_id"] as? String == requestID, ledger["state"] as? String == "failed",
+              integer(manifest["version"], equals: 2),
+              CombinedVerification.hasCompleteTerminalResults(manifest, runID: runID),
+              let rows = manifest["results"] as? [[String: Any]],
+              let row = rows.first(where: { $0["bundle_id"] as? String == bundleID }),
+              V3WireContract.strictBool(row["success"]) == false,
+              let raw = row["failure"] as? [String: Any],
+              let failure = CombinedFailure.decode(raw, expectedID: runID),
+              failure.operation == "refresh", failure.stage == .command, failure.code == .failed,
+              failure.sourceStep == .refreshApplication,
+              failure.signingContext["refresh_failure_kind"] == "invalidParameters",
+              failure.signingContext["local_precondition"] == "legacyProofUnavailable",
+              failure.signingContext["refresh_target_scope"] == "nonHost",
+              let verification = row["verification"] as? [String: Any],
+              integer(verification["version"], equals: 1),
+              verification["profileStore"] as? String == "unavailable",
+              verification["renewal"] as? String == "unknown",
+              verification["certificate"] as? String == "unknown",
+              V3WireContract.strictBool(verification["mutationDispatched"]) == false,
+              V3WireContract.strictBool(verification["installAcknowledged"]) == false else { return false }
+        return true
+    }
+}
+
+@MainActor
+final class V3LegacyReplacementAssessments {
+    static let shared = V3LegacyReplacementAssessments()
+    private let now: () -> Date
+    init(now: @escaping () -> Date = Date.init) { self.now = now }
+    struct Assessment {
+        let target: String
+        let runID: String
+        let requestID: String
+        let binding: V3LegacyReplacementBinding
+        let identityStamp: String
+        let expires: Date
+    }
+    private var tokens: [String: Assessment] = [:]
+    private var reservedSessions: [String: String] = [:]
+    private func recorded(_ target: String, runID: String, requestID: String) throws -> (InstalledApp, V3LegacyReplacementBinding) {
+        let visibleApp: InstalledApp = try v3Resolve(target)
+        let snapshotContext = DatabaseManager.shared.persistentContainer.newBackgroundContext()
+        let objectID = visibleApp.objectID
+        let activeTeamID = DatabaseManager.shared.activeTeam()?.identifier
+        let identityStable = AuthManager.shared.v3IdentityIsStable
+        let identityStamp = AuthManager.shared.v3IdentityStamp
+        let binding = try snapshotContext.performAndWait { () throws -> V3LegacyReplacementBinding in
+            guard let app = try snapshotContext.existingObject(with: objectID) as? InstalledApp,
+                  !app.isDeleted else { throw V3LegacyReplacementPolicy.Refusal.notEligible }
+            let defaults = try V3SharedAppGroup.requireSharedUserDefaults()
+            guard (defaults.string(forKey: "liveContainerAutoRefreshActiveRunID") ?? "").isEmpty,
+                  (defaults.string(forKey: CombinedVerification.uncertainMutationKey) ?? "").isEmpty else { throw V3LegacyReplacementPolicy.Refusal.busy }
+            guard let manifest = defaults.dictionary(forKey: "liveContainerAutoRefreshVerification"),
+                  let ledger = defaults.dictionary(forKey: "liveContainerAutoRefreshRunLedger"),
+                  let record = ledger[runID] as? [String: Any],
+                  V3LegacyReplacementPolicy.eligible(manifest: manifest, ledger: record, runID: runID,
+                      requestID: requestID, bundleID: app.bundleIdentifier),
+                  app.isActive, app.useMainProfile, app.bundleIdentifier != StoreApp.altstoreAppID else { throw V3LegacyReplacementPolicy.Refusal.notEligible }
+            guard let teamID = app.team?.identifier, !teamID.isEmpty,
+                  activeTeamID == teamID,
+                  identityStable, !app.resignedBundleIdentifier.isEmpty else { throw V3LegacyReplacementPolicy.Refusal.identityUnavailable }
+            guard let source = ALTApplication(fileURL: app.fileURL),
+                  source.bundleIdentifier == app.bundleIdentifier,
+                  let fingerprint = app.appBundleFingerprint, !fingerprint.isEmpty,
+                  let digest = AppBundleFingerprint.compute(for: app.fileURL),
+                  AppBundleFingerprint.computeOriginalCacheKey(for: app.fileURL) == fingerprint else { throw V3LegacyReplacementPolicy.Refusal.sourceUnavailable }
+            var extensions: [String: String] = [:]
+            for ext in app.appExtensions {
+                guard ext.bundleIdentifier.hasPrefix(app.bundleIdentifier + "."),
+                      ext.resignedBundleIdentifier.hasPrefix(app.resignedBundleIdentifier + "."),
+                      extensions[ext.bundleIdentifier] == nil else { throw V3LegacyReplacementPolicy.Refusal.identityMismatch }
+                extensions[ext.bundleIdentifier] = ext.resignedBundleIdentifier
+            }
+            guard !extensions.isEmpty, extensions.count <= 128,
+                  Set(extensions.values).count == extensions.count,
+                  Set(source.appExtensions.map { $0.bundleIdentifier }) == Set(extensions.keys),
+                  source.appExtensions.count == extensions.count else { throw V3LegacyReplacementPolicy.Refusal.identityMismatch }
+            guard let historical = CertificateManager.shared.getSigningCertificate(for: app),
+                  let der = historical.data, !der.isEmpty, !historical.serialNumber.isEmpty,
+                  historical.expiryDate > Date(),
+                  let signer = CertificateManager.shared.getSignableCertificate(for: historical.serialNumber) else { throw V3LegacyReplacementPolicy.Refusal.certificateUnavailable }
+            guard signer.x509.data == der, signer.x509.serialNumber == historical.serialNumber,
+                  app.certificateSerialNumber == nil || app.certificateSerialNumber == historical.serialNumber else { throw V3LegacyReplacementPolicy.Refusal.certificateMismatch }
+            let recordValues: [String: Any] = ["target": target, "original": app.bundleIdentifier,
+                "resigned": app.resignedBundleIdentifier, "custom": app.customBundleIdentifier ?? "",
+                "team": teamID, "fingerprint": fingerprint, "extensions": extensions,
+                "installed": app.installedDate.timeIntervalSince1970,
+                "refreshed": app.refreshedDate.timeIntervalSince1970,
+                "expires": app.expirationDate.timeIntervalSince1970,
+                "certificate": app.certificateSerialNumber ?? ""]
+            let bytes = try JSONSerialization.data(withJSONObject: recordValues, options: [.sortedKeys])
+            let recordDigest = SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
+            return V3LegacyReplacementBinding(originalBundleID: app.bundleIdentifier,
+                resignedBundleID: app.resignedBundleIdentifier, customBundleID: app.customBundleIdentifier,
+                teamID: teamID, certificateSerial: historical.serialNumber, certificateDER: der,
+                sourceFingerprint: fingerprint, sourceTreeDigest: digest, extensionIdentities: extensions,
+                recordDigest: recordDigest)
+        }
+        guard AuthManager.shared.v3IdentityIsStable,
+              AuthManager.shared.v3IdentityStamp == identityStamp,
+              DatabaseManager.shared.activeTeam()?.identifier == activeTeamID else {
+            throw V3LegacyReplacementPolicy.Refusal.staleAssessment
+        }
+        return (visibleApp, binding)
+    }
+    func prepare(target: String, runID: String, requestID: String) -> [String: Any] {
+        tokens = tokens.filter { $0.value.expires > now() }
+        do {
+            guard V3HeadlessRuntime.shared.operations.activeMutationID == nil,
+                  try V3OperationRecoveryJournal.current() == nil,
+                  try V3OperationRecoveryJournal.direct() == nil else { throw V3LegacyReplacementPolicy.Refusal.busy }
+            let (_, binding) = try recorded(target, runID: runID, requestID: requestID)
+            tokens.removeAll() // at most one review, never a backlog of actionable replacements
+            reservedSessions.removeAll()
+            let token = UUID().uuidString
+            tokens[token] = Assessment(target: target, runID: runID, requestID: requestID,
+                binding: binding, identityStamp: AuthManager.shared.v3IdentityStamp, expires: now().addingTimeInterval(120))
+            return ["version": 1, "eligible": true, "reason": "available", "riskAcknowledgmentVersion": 1,
+                "token": token, "expiresInSeconds": 120, "extensionCount": binding.extensionIdentities.count]
+        } catch {
+            return ["version": 1, "eligible": false,
+                "reason": (error as? V3LegacyReplacementPolicy.Refusal)?.rawValue ?? "notEligible",
+                "riskAcknowledgmentVersion": 1]
+        }
+    }
+    func reserve(_ token: String, session: String) throws {
+        guard V3LegacyReplacementPolicy.canonical(session), let assessment = tokens[token],
+              assessment.expires > now(), reservedSessions[token] == nil || reservedSessions[token] == session else {
+            throw V3LegacyReplacementPolicy.Refusal.staleAssessment
+        }
+        _ = try validate(assessment)
+        reservedSessions[token] = session
+    }
+    func consume(_ token: String, session: String) throws -> Assessment {
+        guard reservedSessions.removeValue(forKey: token) == session,
+              let assessment = tokens.removeValue(forKey: token), assessment.expires > now() else { throw V3LegacyReplacementPolicy.Refusal.staleAssessment }
+        _ = try validate(assessment)
+        return assessment
+    }
+    func validate(_ assessment: Assessment) throws -> InstalledApp {
+        try Task.checkCancellation()
+        guard AuthManager.shared.v3IdentityIsStable,
+              assessment.identityStamp == AuthManager.shared.v3IdentityStamp else { throw V3LegacyReplacementPolicy.Refusal.staleAssessment }
+        let (app, binding) = try recorded(assessment.target, runID: assessment.runID, requestID: assessment.requestID)
+        guard binding == assessment.binding else { throw V3LegacyReplacementPolicy.Refusal.staleAssessment }
+        return app
     }
 }
 
@@ -12998,7 +13651,10 @@ final class V3OperationCenter {
         V3SideStoreService.shared.cancellations.removeValue(forKey: id)
         cleanupTemporaryIPA(id: id)
         mutationRegistry.finish(id)
-        finish(id: id, response: terminal)
+        let observed = sessions[id]?.group?.verificationSnapshot().values.map { $0.wire } ?? []
+        let qualifiedTerminal = V3DirectInstallEvidencePolicy.applying(terminal, kind: driver.kind,
+            observations: observed, operationStarted: true)
+        finish(id: id, response: qualifiedTerminal)
         debugLog("[V3_OP] TERMINAL session=\(id) kind=\(driver.kind) state=\(terminal["state"] as? String ?? "") stage=\(terminal["stage"] as? String ?? "") code=\(terminal["code"] as? String ?? "")")
         cleanupSessions()
     }
@@ -13303,6 +13959,20 @@ final class V3OperationCenter {
         let background = DatabaseManager.shared.persistentContainer.newBackgroundContext()
         let baseContext = StandaloneOperationContext(steps: .signIn, dbBackgroundContext: background)
         switch kind {
+        case "legacyReplacement":
+            let assessment = try V3LegacyReplacementAssessments.shared.consume(target, session: id)
+            let app = try V3LegacyReplacementAssessments.shared.validate(assessment)
+            let replacementHandler = V3HeadlessPipelineHandler(sessionID: id,
+                legacyReplacementBinding: assessment.binding, replacementAdmission: { [weak self] in
+                    guard let self, self.activeMutationID == id, let session = self.sessions[id],
+                          session.terminal.isEmpty, !session.terminal.isCancellationRequested,
+                          session.deadline > Date() else { throw CancellationError() }
+                    _ = try V3LegacyReplacementAssessments.shared.validate(assessment)
+                })
+            return V3OpDriver(kind: kind) {
+                try await self.single(id: id, operation: .resign(app, alternateIconMode: .preserve),
+                    handler: replacementHandler, context: baseContext)
+            }
         case "install", "installURL", "installSharedIPA":
             let installTarget = try await resolveInstallTarget(id: id, kind: kind, target: target)
             let app: AppProtocol
@@ -13338,6 +14008,10 @@ final class V3OperationCenter {
             guard app.isActive, app.bundleIdentifier != StoreApp.altstoreAppID else { throw V3SideStoreServiceError.unsupported }
             return V3OpDriver(kind: kind) {
                 let group = RefreshGroup(context: baseContext)
+                var undispatched = V3RefreshVerification()
+                undispatched.mutationDispatched = false
+                undispatched.installAcknowledged = false
+                group.setVerification(undispatched, for: app.bundleIdentifier)
                 self.sessions[id]?.group = group
                 V3SideStoreService.shared.cancellations[id] = { group.cancel(); group.progress.cancel() }
                 do {
@@ -13387,24 +14061,30 @@ final class V3OperationCenter {
 
     private func single(id: String, operation: AppOperation, handler: V3HeadlessPipelineHandler,
                         context: StandaloneOperationContext) async throws {
+        // Register before invoking an API that may synchronously complete or fail admission.
+        let group = RefreshGroup(context: context)
+        var undispatched = V3RefreshVerification()
+        undispatched.mutationDispatched = false
+        undispatched.installAcknowledged = false
+        group.setVerification(undispatched, for: operation.bundleIdentifier)
+        guard var session = sessions[id], session.terminal.isEmpty,
+              !session.terminal.isCancellationRequested else { throw CancellationError() }
+        session.group = group
+        sessions[id] = session
+        V3SideStoreService.shared.cancellations[id] = { group.cancel(); group.progress.cancel() }
         try await withTaskCancellationHandler(operation: {
+            try Task.checkCancellation()
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
                 let gate = V3ServiceCallbackGate(continuation)
-                let group = AppManager.shared.pipelineRunner.performSingleOperation(operation, handler: handler, context: context) { result in
+                _ = AppManager.shared.pipelineRunner.performSingleOperation(operation, handler: handler,
+                    context: context, suppliedGroup: group) { result in
                     gate.settle(result.map { _ in () })
-                }
-                Task { @MainActor in
-                    guard var session = self.sessions[id], session.terminal.isEmpty else { return }
-                    session.group = group
-                    let cancellationRequested = session.terminal.isCancellationRequested
-                    self.sessions[id] = session
-                    V3SideStoreService.shared.cancellations[id] = { group.cancel(); group.progress.cancel() }
-                    if cancellationRequested { group.cancel(); group.progress.cancel() }
                 }
             }
         }, onCancel: {
             Task { @MainActor in
-                self.sessions[id]?.group?.cancel()
+                group.cancel()
+                group.progress.cancel()
                 if let cancel = V3SideStoreService.shared.cancellations[id] { cancel() }
             }
         })
@@ -13991,11 +14671,20 @@ enum V3BackendCommands {
         }
     }
 
+    static func developerAppIDRow(_ appID: ALTAppID) -> [String: Any] {
+        var row: [String: Any] = ["identifier": appID.identifier, "name": appID.name,
+                                  "bundleID": appID.bundleIdentifier]
+        // Send the portal's App ID expiration, not the installed app/profile
+        // signing expiry. Missing dates stay absent and remain unknown in UI.
+        if let expiration = appID.expirationDate, expiration.timeIntervalSinceReferenceDate.isFinite {
+            row["expirationDate"] = expiration
+        }
+        return row
+    }
+
     static func developerAppIDs() async throws -> [[String: Any]] {
         _ = try await AuthManager.shared.getAuthenticatedSession()
-        return try await DeveloperPortalProxy.shared.fetchAppIDs().map {
-            ["identifier": $0.identifier, "name": $0.name, "bundleID": $0.bundleIdentifier]
-        }
+        return try await DeveloperPortalProxy.shared.fetchAppIDs().map(developerAppIDRow)
     }
 
     static func developerGroups() async throws -> [[String: Any]] {
@@ -14312,13 +15001,16 @@ enum V3BackendCommands {
 
     static func health() async -> [String: Any] {
         let hostSigning = await hostSigningHealth()
-        let account = DatabaseManager.shared.activeAccount()?.appleID ?? "Not signed in"
+        let activeAccount = DatabaseManager.shared.activeAccount()
+        let account = activeAccount?.appleID ?? "Not signed in"
         let team = DatabaseManager.shared.activeTeam()
         var anisette: [String: Any] = ["servers": 0, "offline": UserDefaults.standard.bool(forKey: "isAnisetteOfflineMode")]
         let servers = await AnisetteServersManager.shared.loadLocalServers()
         anisette["servers"] = servers.count
         anisette["active"] = await AnisetteServersManager.shared.getActiveServerURLs()
         return ["account": account, "team": team?.name ?? "No active team",
+                "activeAccountPresent": activeAccount != nil,
+                "activeTeamPresent": team != nil,
                 "certificate": CertificateManager.shared.activeCertificate == nil ? "No active certificate" : "Active certificate available",
                 "pairing": pairingFileStatus(),
                 "anisette": anisette,
@@ -14408,6 +15100,87 @@ public enum CombinedRefreshTargetPolicy {
 }
 
 // LC_REFRESH_METADATA_SANITIZED_V1: never forward arbitrary saved result dictionaries.
+public struct V3RefreshProfileEvidence {
+    public let mutationDispatched: Bool
+    public let installAcknowledged: Bool
+    public let profileStore: String
+    public let renewal: String
+    public let certificate: String
+    public let reason: String?
+    // Legacy wire name: observed constraints retained; not historical-profile authenticity,
+    // installed-binary selection, future launch, or Keychain usability attestation.
+    public let preservation: String?
+
+    public init?(_ value: Any?) {
+        guard let raw = value as? [String: Any],
+              Set(raw.keys).isSubset(of: ["version", "mutationDispatched", "installAcknowledged", "profileStore", "renewal", "certificate", "reason", "preservation"]),
+              let version = raw["version"] as? NSNumber, CFGetTypeID(version) != CFBooleanGetTypeID(),
+              ["c", "s", "i", "l", "q", "C", "S", "I", "L", "Q"].contains(String(cString: version.objCType)), version.intValue == 1,
+              let dispatched = raw["mutationDispatched"] as? NSNumber, CFGetTypeID(dispatched) == CFBooleanGetTypeID(),
+              let acknowledged = raw["installAcknowledged"] as? NSNumber, CFGetTypeID(acknowledged) == CFBooleanGetTypeID(),
+              let store = raw["profileStore"] as? String, ["matched", "mismatch", "unavailable"].contains(store),
+              let renewal = raw["renewal"] as? String, ["extended", "unchanged", "shortened", "unknown"].contains(renewal),
+              let certificate = raw["certificate"] as? String, ["valid", "unknown", "invalid"].contains(certificate) else { return nil }
+        let preservation = raw["preservation"] as? String
+        if raw["preservation"] != nil {
+            guard preservation == "authorizationPreserved" else { return nil }
+        }
+        let reason = raw["reason"] as? String
+        if raw["reason"] != nil {
+            guard let reason, ["profileAbsent", "profileMismatch", "readbackUnavailable", "baselineUnavailable", "expiryUnchanged", "expiryShortened", "certificateUnknown", "certificateExpired", "certificateRevoked"].contains(reason) else { return nil }
+        }
+        // Contradictory observations cannot be promoted by a permissive parser.
+        guard !acknowledged.boolValue || dispatched.boolValue,
+              acknowledged.boolValue || (store == "unavailable" && renewal == "unknown"),
+              store == "matched" || renewal == "unknown" else { return nil }
+        if let reason {
+            switch reason {
+            case "profileAbsent", "profileMismatch": guard store == "mismatch" else { return nil }
+            case "readbackUnavailable": guard store == "unavailable" else { return nil }
+            case "baselineUnavailable": guard renewal == "unknown" else { return nil }
+            case "expiryUnchanged": guard renewal == "unchanged" else { return nil }
+            case "expiryShortened": guard renewal == "shortened" else { return nil }
+            case "certificateUnknown": guard certificate == "unknown" else { return nil }
+            case "certificateExpired", "certificateRevoked": guard certificate == "invalid" else { return nil }
+            default: return nil
+            }
+        }
+        self.mutationDispatched = dispatched.boolValue
+        self.installAcknowledged = acknowledged.boolValue
+        self.profileStore = store; self.renewal = renewal; self.certificate = certificate; self.reason = reason
+        self.preservation = preservation
+    }
+    public var isRenewed: Bool {
+        installAcknowledged && profileStore == "matched" && renewal == "extended" && certificate == "valid"
+    }
+    public var wire: [String: Any] {
+        var value: [String: Any] = ["version": 1, "mutationDispatched": mutationDispatched, "installAcknowledged": installAcknowledged,
+            "profileStore": profileStore, "renewal": renewal, "certificate": certificate]
+        if let reason { value["reason"] = reason }
+        if let preservation { value["preservation"] = preservation }
+        return value
+    }
+}
+
+public enum V3RefreshTransportObservation {
+    public static func validated(_ value: Any?) -> [String: Any]? {
+        guard let raw = value as? [String: Any], Set(raw.keys) == ["version", "readiness", "scope"],
+              let version = raw["version"] as? NSNumber, CFGetTypeID(version) != CFBooleanGetTypeID(),
+              ["c", "s", "i", "l", "q", "C", "S", "I", "L", "Q"].contains(String(cString: version.objCType)), version.intValue == 1,
+              raw["readiness"] as? String == "ready", raw["scope"] as? String == "ownedBatch" else { return nil }
+        return ["version": 1, "readiness": "ready", "scope": "ownedBatch"]
+    }
+    public static func recorded(in record: [String: Any], runID: String) -> Bool {
+        guard UUID(uuidString: runID)?.uuidString == runID, record["run_id"] as? String == runID,
+              ["completed", "failed"].contains(record["state"] as? String ?? ""),
+              let summary = record["manifest_summary"] as? [String: Any], summary["run_id"] as? String == runID,
+              let version = summary["version"] as? NSNumber, CFGetTypeID(version) != CFBooleanGetTypeID(),
+              ["c", "s", "i", "l", "q", "C", "S", "I", "L", "Q"].contains(String(cString: version.objCType)), version.intValue == 2,
+              summary["schema"] as? String == "LiveContainerRefreshManifestSummaryV2" else { return false }
+        return validated(summary["transport_observation"]) != nil
+    }
+}
+
 public enum CombinedVerification {
     static let uncertainMutationKey = "liveContainerAutoRefreshUncertainMutationRunID"
     static func clearUncertainty(_ defaults: UserDefaults, runID: String) {
@@ -14453,6 +15226,7 @@ public enum CombinedVerification {
     }
     static func sanitized(_ payload: [String: Any], runID: String) -> [String: Any] {
         guard let manifest = payload["liveContainerAutoRefreshVerification"] as? [String: Any],
+              hasCompleteTerminalResults(manifest, runID: runID),
               manifest["run_id"] as? String == runID,
               let expected = manifest["expected_ids"] as? [String], expected.count <= 1024,
               expected.allSatisfy({ !$0.isEmpty && $0.utf8.count <= 512 }),
@@ -14503,11 +15277,13 @@ public enum CombinedVerification {
         if let skipped = manifest["skipped_ids"] as? [String] { result["skipped_ids"] = skipped }
         if let date = manifest["date"] as? Date { result["date"] = date }
         if let manifestHostHandoff { result["host_handoff"] = manifestHostHandoff }
+        if let observation = V3RefreshTransportObservation.validated(manifest["transport_observation"]) { result["transport_observation"] = observation }
         result["results"] = entries.map { entry -> [String: Any] in
             guard let identifier = entry["bundle_id"] as? String, expected.contains(identifier),
                   let success = strictBoolean(entry["success"]) else { return [:] }
             var item: [String: Any] = ["bundle_id": identifier, "success": success]
             for key in ["refreshed_date", "expiration_date"] { if let value = entry[key] as? Date { item[key] = value } }
+            if let evidence = V3RefreshProfileEvidence(entry["verification"]) { item["verification"] = evidence.wire }
             if !success {
                 let native = NSError(domain: entry["error_domain"] as? String ?? "redacted", code: entry["error_code"] as? Int ?? 0,
                     userInfo: [NSLocalizedDescriptionKey: entry["error"] as? String ?? ""])
@@ -14535,6 +15311,40 @@ public enum CombinedVerification {
 
 
 // LC_STRUCTURED_FAILURE_V1: fixed vocabulary, no arbitrary userInfo/descriptions on the wire.
+/// Read-only CMS signer observations, never a profile authority or acceptance decision.
+/// Only verified public-certificate fingerprints are permitted; no certificate content/names.
+public struct V3CMSSignerDiagnostic {
+    public static let contextKey = "cms_signer_diagnostic"
+    public let encoded: String
+    private let fields: [String]
+    public init?(encoded: String) {
+        guard encoded.utf8.count <= 200 else { return nil }
+        let fields = encoded.components(separatedBy: "|")
+        guard fields.count == 9, fields[0] == "cs1",
+              ["installed", "candidate", "freshInstalled", "freshCandidate"].contains(fields[1]),
+              fields[2...6].allSatisfy({ ["unchecked", "passed", "failed"].contains($0) }),
+              fields[6] == "failed" else { return nil }
+        let verified = fields[2...5].allSatisfy { $0 == "passed" }
+        if verified {
+            guard fields[7].utf8.count == 4, fields[7].utf8.allSatisfy({ $0 == 48 || $0 == 49 }),
+                  fields[8] == "unknown" || (fields[8].utf8.count == 64 && fields[8].utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) })) else { return nil }
+        } else {
+            guard fields[7] == "unchecked", fields[8] == "unknown" else { return nil }
+        }
+        self.encoded = encoded
+        self.fields = fields
+    }
+    public var technicalDetails: String {
+        var result = " cms_signer_input=\(fields[1]) cms_signer_algorithm=\(fields[2]) cms_signer_chain=\(fields[3]) cms_signer_signature=\(fields[4]) cms_signer_time=\(fields[5]) cms_signer_pin=\(fields[6])"
+        let names = ["leaf_name", "issuer_name", "profile_marker", "app_developer_marker"]
+        let bits = fields[7] == "unchecked" ? [] : fields[7].map(String.init)
+        for (index, name) in names.enumerated() {
+            result += " cms_signer_\(name)_observed=\(bits.isEmpty ? "unchecked" : (bits[index] == "1" ? "yes" : "no"))"
+        }
+        return result + " cms_signer_sha256=\(fields[8]) cms_signer_diagnostic_only=yes"
+    }
+}
+
 public struct CombinedFailure: Error, LocalizedError {
     public struct LaunchContext: Equatable {
         public static let bridgeErrorDomain = "io.sidestore.LiveContainer.ExtensionLaunch"
@@ -14694,6 +15504,7 @@ public struct CombinedFailure: Error, LocalizedError {
     }
 
     public enum SafeCause: String, CaseIterable {
+        case databaseLayoutBlocked, databaseLayoutConflict, databaseAppGroupUnavailable, databasePersistenceFailed, databaseStartupFailed, databaseHostBundleUnavailable, databaseHostProfileUnavailable, databaseModelUnrecognized, databaseMigrationPathUnavailable, databaseMigrationFailed, databaseSaveFailed
         case networkConnectionLost
         case networkTimedOut
         case networkUnavailable
@@ -14772,6 +15583,8 @@ public struct CombinedFailure: Error, LocalizedError {
 
         fileprivate var inferredRetryable: Bool? {
             switch self {
+            case .databaseLayoutBlocked, .databaseLayoutConflict, .databaseAppGroupUnavailable, .databasePersistenceFailed, .databaseStartupFailed, .databaseHostBundleUnavailable, .databaseHostProfileUnavailable, .databaseModelUnrecognized, .databaseMigrationPathUnavailable, .databaseMigrationFailed, .databaseSaveFailed:
+                return false
             case .networkConnectionLost, .networkTimedOut, .networkUnavailable,
                  .signingNetworkConnectionLost, .signingNetworkTimedOut, .signingNetworkUnavailable,
                  .wifiUnavailable, .localDevVPNUnavailable:
@@ -14938,11 +15751,35 @@ public struct CombinedFailure: Error, LocalizedError {
         self.safeCause = safeCause ?? inferredSourceAddBusy
         self.sourceStep = sourceStep
         var context = Self.validatedSigningContext(signingContext) ?? [:]
-        if normalized != "refresh" || stage != .signing || code != .failed || sourceStep != .provisioningProfileFetch {
+        let selectionScope = normalized == "refresh" && stage == .command && code == .failed && sourceStep == .refreshApplication
+        let preparationScope = normalized == "refresh" && stage == .signing && code == .failed && sourceStep == .provisioningProfileFetch
+        let local = context["local_precondition"] ?? ""
+        if !(selectionScope && Self.refreshSelectionPreconditions.contains(local)) &&
+            !(preparationScope && (["missingTargetAppBundle", "unknownTeamType", "unresolvedAppGroupPlaceholder", "missingProgressWeight", "invalidProgressReuse", "missingPipelineStepMapping"].contains(local) || Self.preservationRefreshPreconditions.contains(local))) {
             context.removeValue(forKey: "local_precondition")
+        }
+        let preservationScope = preparationScope && Self.preservationRefreshPreconditions.contains(local)
+        if !(selectionScope || preservationScope) || context["local_precondition"] == nil { context.removeValue(forKey: "refresh_target_scope") }
+        if !(selectionScope || preservationScope) || context["local_precondition"] != "preservationAuthorityConflict" {
+            context.removeValue(forKey: "preservation_conflict")
+        }
+        if !(selectionScope || preservationScope) || !Self.preservationRefreshPreconditions.contains(context["local_precondition"] ?? "") {
+            context.removeValue(forKey: "signing_certificate_source")
         }
         if normalized != "refresh" || stage != .command || code != .failed || sourceStep != .refreshReadiness {
             context.removeValue(forKey: "refresh_readiness_reason")
+        }
+        // The real signing NSError wrapper records unknownSigningCause even for
+        // typed preservation refusals. It is not a competing concrete diagnosis.
+        if !(selectionScope || preservationScope) ||
+            (self.safeCause != nil && self.safeCause != .unknownSigningCause) ||
+            context["preservation_conflict"] != "embeddedDERUnsupportedSigner" {
+            context.removeValue(forKey: V3CMSSignerDiagnostic.contextKey)
+        }
+        if !(selectionScope || preservationScope) ||
+            (self.safeCause != nil && self.safeCause != .unknownSigningCause) ||
+            context["local_precondition"] != "preservationEvidenceUnavailable" {
+            context.removeValue(forKey: "apple_profile_origin")
         }
         self.signingContext = context
         self.retryable = retryable ?? self.safeCause?.inferredRetryable
@@ -14964,24 +15801,90 @@ public struct CombinedFailure: Error, LocalizedError {
     ]
     public static func validatedWireSigningContext(_ supplied: Any) -> [String: String]? {
         guard var fields = supplied as? [String: Any] else { return nil }
+        if fields["apple_profile_origin"] != nil &&
+            (!(fields["apple_profile_origin"] is String) || fields.count > 20) {
+            fields.removeValue(forKey: "apple_profile_origin")
+        }
+        if fields[V3CMSSignerDiagnostic.contextKey] != nil &&
+            (!(fields[V3CMSSignerDiagnostic.contextKey] is String) || fields.count > 20) {
+            fields.removeValue(forKey: V3CMSSignerDiagnostic.contextKey)
+        }
         if fields["refresh_readiness_reason"] != nil && !(fields["refresh_readiness_reason"] is String) {
             fields.removeValue(forKey: "refresh_readiness_reason")
         }
         if fields["local_precondition"] != nil && !(fields["local_precondition"] is String) {
             fields.removeValue(forKey: "local_precondition")
         }
+        if fields["refresh_target_scope"] != nil && !(fields["refresh_target_scope"] is String) {
+            fields.removeValue(forKey: "refresh_target_scope")
+        }
+        if fields["signing_certificate_source"] != nil && (!(fields["signing_certificate_source"] is String) || fields.count > 20) {
+            fields.removeValue(forKey: "signing_certificate_source")
+        }
+        if fields["preservation_conflict"] != nil && (!(fields["preservation_conflict"] is String) || fields.count > 20) {
+            fields.removeValue(forKey: "preservation_conflict")
+        }
         guard let strings = V3AuthenticationDiagnostics.sanitizingWireContext(fields) else { return nil }
         return validatedSigningContext(strings)
     }
+    public static let refreshSelectionPreconditions: Set<String> = ["missingTargetAppBundle", "missingRefreshProfiles", "missingInstalledRecord", "missingMainProfile", "missingVerifiedCertificate", "mainProfileIdentityMismatch", "mainProfileExpired", "mainProfileCertificateMismatch", "extensionOutsideParent", "extensionProfileIdentityMismatch", "extensionProfileExpired", "extensionProfileCertificateMismatch", "extensionTeamMismatch", "legacyProofUnavailable", "legacyHostProofUnavailable", "missingExtensionProfile", "unexpectedProfileKeys", "inconsistentProfileUUID", "unexpectedProfileUUID", "preservationIdentityUnavailable", "preservationMalformedProfile", "preservationEvidenceUnavailable", "preservationAuthorityConflict", "preservationUUIDConflict", "preservationAuthorizationChanged", "preservationExpiredCertificate", "preservationNotExtended", "preservationSnapshotChanged", "preservationPortalIdentityUnavailable"]
+    /// Finite Apple-origin read observations, never provider text or a trust verdict.
+    public static let appleProfileOriginKinds: Set<String> = ["requestUnavailable", "recordNotFound", "ambiguousRecord", "responseMismatch", "invalidResponse", "responseTooLarge", "operationCancelled", "operationExpired", "ownershipChanged"]
+    public static let preservationConflictKinds: Set<String> = ["multipleIdentities", "alternateIdentity", "teamMismatch", "prefixMismatch", "signerMissing", "entitlementsDiffer", "certificatesDiffer", "devicesDiffer", "platformsDiffer", "embeddedDERDiffer", "displayMetadataDiffer", "otherAuthorityDiffer", "embeddedDERUnsupportedSigner", "embeddedDERSignerTimeInvalid", "embeddedDERVerificationFailed", "embeddedDERUnsupportedRepresentation", "embeddedDERBindingMismatch"]
+    public static let preservationRefreshPreconditions: Set<String> = ["preservationIdentityUnavailable", "preservationMalformedProfile", "preservationEvidenceUnavailable", "preservationAuthorityConflict", "preservationUUIDConflict", "preservationAuthorizationChanged", "preservationExpiredCertificate", "preservationNotExtended", "preservationSnapshotChanged", "preservationPortalIdentityUnavailable"]
+    private static let refreshLocalPreconditions: Set<String> = refreshSelectionPreconditions.union(["unknownTeamType", "unresolvedAppGroupPlaceholder", "missingProgressWeight", "invalidProgressReuse", "missingPipelineStepMapping"])
     public static func validatedSigningContext(_ value: [String: String]) -> [String: String]? {
-        var fields = V3AuthenticationDiagnostics.sanitizingContext(V3TemporaryADIConsumption.sanitizingContext(value))
+        var supplied = value
+        if supplied.count > 20 { supplied.removeValue(forKey: "apple_profile_origin") }
+        // This read-only extension never evicts existing failure facts.
+        if supplied.count > 20 { supplied.removeValue(forKey: V3CMSSignerDiagnostic.contextKey) }
+        // Drop this ancillary extension before other sanitizers can trim existing facts.
+        if supplied.count > 20 { supplied.removeValue(forKey: "signing_certificate_source") }
+        if supplied.count > 20 { supplied.removeValue(forKey: "preservation_conflict") }
+        var fields = V3AuthenticationDiagnostics.sanitizingContext(V3TemporaryADIConsumption.sanitizingContext(supplied))
+        if let source = fields["signing_certificate_source"] {
+            let verified = source == "verifiedRefreshCache" && fields["signing_certificate_present"] == "true" &&
+                fields["signing_certificate_serial_sha256"]?.range(of: "^[0-9a-f]{64}$", options: .regularExpression) != nil
+            let unavailable = source == "unavailable" && fields["signing_certificate_present"] == "false" &&
+                fields["signing_certificate_serial_sha256"] == nil
+            if !(verified || unavailable) || fields["refresh_failure_kind"] != "invalidParameters" ||
+                !Self.preservationRefreshPreconditions.contains(fields["local_precondition"] ?? "") {
+                fields.removeValue(forKey: "signing_certificate_source")
+            }
+        }
+        // Optional local subtype cannot invalidate or add privilege to the primary failure.
+        if let conflict = fields["preservation_conflict"],
+           !Self.preservationConflictKinds.contains(conflict) ||
+           fields["local_precondition"] != "preservationAuthorityConflict" ||
+           fields["refresh_failure_kind"] != "invalidParameters" || fields.count > 20 {
+            fields.removeValue(forKey: "preservation_conflict")
+        }
+        if let raw = fields[V3CMSSignerDiagnostic.contextKey],
+           V3CMSSignerDiagnostic(encoded: raw) == nil ||
+           fields["refresh_target_scope"] != "nonHost" ||
+           fields["preservation_conflict"] != "embeddedDERUnsupportedSigner" ||
+           fields["local_precondition"] != "preservationAuthorityConflict" ||
+           fields["refresh_failure_kind"] != "invalidParameters" {
+            fields.removeValue(forKey: V3CMSSignerDiagnostic.contextKey)
+        }
+        if let origin = fields["apple_profile_origin"],
+           origin.utf8.count > 32 || !Self.appleProfileOriginKinds.contains(origin) ||
+           fields["refresh_target_scope"] != "nonHost" ||
+           fields["local_precondition"] != "preservationEvidenceUnavailable" ||
+           fields["refresh_failure_kind"] != "invalidParameters" {
+            fields.removeValue(forKey: "apple_profile_origin")
+        }
         // This optional observation must never replace or invalidate the primary
         // failure. Admit only the finite local guard vocabulary, with its kind.
         if let local = fields["local_precondition"],
            fields["refresh_failure_kind"] != "invalidParameters" ||
-           !["missingTargetAppBundle", "unknownTeamType", "unresolvedAppGroupPlaceholder",
-             "missingProgressWeight", "invalidProgressReuse", "missingPipelineStepMapping"].contains(local) || fields.count > 20 {
+           !Self.refreshLocalPreconditions.contains(local) || fields.count > 20 {
             fields.removeValue(forKey: "local_precondition")
+        }
+        if let scope = fields["refresh_target_scope"],
+           !["host", "nonHost", "unknown"].contains(scope) ||
+           !Self.refreshSelectionPreconditions.contains(fields["local_precondition"] ?? "") {
+            fields.removeValue(forKey: "refresh_target_scope")
         }
         if let reason = fields["refresh_readiness_reason"] {
             let eligible = (reason == "vpnUnavailable" && fields["refresh_failure_kind"] == "noVPN") ||
@@ -15017,6 +15920,10 @@ public struct CombinedFailure: Error, LocalizedError {
                 guard ["recorded", "trimmed", "rejected", "notRecorded"].contains(text) else { return nil }; continue
             }
 
+            if key == V3CMSSignerDiagnostic.contextKey {
+                guard V3CMSSignerDiagnostic(encoded: text) != nil else { return nil }
+                continue
+            }
             if key == V3ConstructorFaultDiagnostic.contextKey {
                 guard V3ConstructorFaultDiagnostic(encoded: text) != nil else { return nil }
                 continue
@@ -15050,15 +15957,26 @@ public struct CombinedFailure: Error, LocalizedError {
                 guard (text == "vpnUnavailable" && fields["refresh_failure_kind"] == "noVPN") ||
                     (text == "peerProbeFailed" && fields["refresh_failure_kind"] == "invalidVPN") ||
                     (text == "peerAddressUnavailable" && fields["refresh_failure_kind"] == "noDevice") else { return nil }
+            case "refresh_target_scope":
+                guard ["host", "nonHost", "unknown"].contains(text),
+                      Self.refreshSelectionPreconditions.contains(fields["local_precondition"] ?? "") else { return nil }
+            case "apple_profile_origin":
+                guard text.utf8.count <= 32, Self.appleProfileOriginKinds.contains(text),
+                      fields["refresh_target_scope"] == "nonHost",
+                      fields["local_precondition"] == "preservationEvidenceUnavailable",
+                      fields["refresh_failure_kind"] == "invalidParameters" else { return nil }
+            case "preservation_conflict":
+                guard Self.preservationConflictKinds.contains(text),
+                      fields["local_precondition"] == "preservationAuthorityConflict",
+                      fields["refresh_failure_kind"] == "invalidParameters" else { return nil }
             case "local_precondition":
                 guard fields["refresh_failure_kind"] == "invalidParameters",
-                    ["missingTargetAppBundle", "unknownTeamType", "unresolvedAppGroupPlaceholder",
-                     "missingProgressWeight", "invalidProgressReuse", "missingPipelineStepMapping"].contains(text) else { return nil }
+                    Self.refreshLocalPreconditions.contains(text) else { return nil }
             case "refresh_failure_kind":
                 guard ["invalidParameters", "invalidOperationContext", "notAuthenticated", "unknownResult",
                     "missingAppBundle", "missingProvisioningProfile", "certificateExpired", "certificateRevoked",
                     "customCertificateExpired", "customCertificateRevoked", "certificateChanged", "invalidApp",
-                    "invalidPairingFile", "pairingNotComplete", "noDevice", "noConnection", "noVPN", "invalidVPN",
+                    "invalidPairingFile", "pairingNotComplete", "noDevice", "noConnection", "noVPN", "invalidVPN", "certificateVerificationUnavailable",
                     "notReachable", "minimuxerNotStarted", "timedOut", "unknownOperation", "otherOperation"].contains(text) else { return nil }
             case "server_code":
                 guard text == "unknown" || (text.utf8.count <= 20 && Int(text).map({ String($0) }) == text) else { return nil }
@@ -15089,6 +16007,10 @@ public struct CombinedFailure: Error, LocalizedError {
                     "SERVICE_UNAVAILABLE", "UNEXPECTED_ERROR", "UNKNOWN_ERROR"].contains(text) else { return nil }
             case "account_binding", "team_binding":
                 guard text == "verified" else { return nil }
+            case "signing_certificate_source":
+                guard ["verifiedRefreshCache", "unavailable"].contains(text),
+                      fields["refresh_failure_kind"] == "invalidParameters",
+                      Self.preservationRefreshPreconditions.contains(fields["local_precondition"] ?? "") else { return nil }
             case "signing_certificate_present":
                 guard text == "true" || text == "false" else { return nil }
             case "preferred_parent_id_match":
@@ -15230,7 +16152,51 @@ public struct CombinedFailure: Error, LocalizedError {
         default: return nil
         }
     }
+    private var refreshSelectionPrecondition: String? {
+        guard operation == "refresh", code == .failed,
+              signingContext["refresh_failure_kind"] == "invalidParameters",
+              let token = signingContext["local_precondition"],
+              Self.refreshSelectionPreconditions.contains(token),
+              (stage == .command && sourceStep == .refreshApplication) ||
+                (stage == .signing && sourceStep == .provisioningProfileFetch && Self.preservationRefreshPreconditions.contains(token)) else { return nil }
+        return token
+    }
     private var localRefreshMessage: String? {
+        switch refreshSelectionPrecondition {
+        case "missingTargetAppBundle": return "The target app bundle required for this refresh is missing."
+        case "missingRefreshProfiles": return "The refresh has no provisioning profiles to install."
+        case "missingInstalledRecord": return "The installed app record required for this refresh is missing."
+        case "missingMainProfile": return "The main app provisioning profile could not be selected."
+        case "missingVerifiedCertificate": return "The verified signing certificate required to select profiles is missing."
+        case "mainProfileIdentityMismatch": return "The selected main profile does not authorize the app identity."
+        case "mainProfileExpired": return "The selected main profile has already expired."
+        case "mainProfileCertificateMismatch": return "The selected main profile does not contain the verified signing certificate."
+        case "extensionOutsideParent": return "An app extension is outside the parent app identity."
+        case "extensionProfileIdentityMismatch": return "A selected extension profile does not authorize that extension."
+        case "extensionProfileExpired": return "A selected extension profile has already expired."
+        case "extensionProfileCertificateMismatch": return "A selected extension profile does not contain the verified signing certificate."
+        case "extensionTeamMismatch": return "An extension profile belongs to a different team than the main profile."
+        case "preservationIdentityUnavailable": return "Refresh stopped because the historical app identity and signing certificate could not be linked. The installed app was preserved."
+        case "preservationMalformedProfile": return "Refresh stopped because a profile contains unsupported or incomplete authorization data. The installed app was preserved."
+        case "preservationEvidenceUnavailable": return "Refresh stopped because the profiles could not be read and matched safely. The installed app was preserved."
+        case "preservationAuthorityConflict": return "Refresh stopped because observed profile constraints are ambiguous or conflicting. The installed app was preserved."
+        case "preservationUUIDConflict": return "Refresh stopped because one profile identifier refers to conflicting profile contents. The installed app was preserved."
+        case "preservationAuthorizationChanged": return "Refresh stopped because the new profile would change existing authorization or signing certificates. The installed app was preserved."
+        case "preservationExpiredCertificate": return "Refresh stopped because the existing signing certificate is no longer valid. Profile-only renewal cannot extend the certificate. The installed app was preserved."
+        case "preservationNotExtended": return "Refresh stopped because the new profile does not extend effective validity. The installed app was preserved."
+        case "preservationSnapshotChanged": return "Refresh stopped because the device profile inventory changed during verification. The installed app was preserved."
+        case "preservationPortalIdentityUnavailable": return "Refresh stopped because the existing developer account app identity could not be matched without changing it. The installed app was preserved."
+        case "legacyProofUnavailable": return "The installed app could not be linked to sufficient refresh evidence. This does not mean its signature is invalid. The app has not been replaced."
+        case "legacyHostProofUnavailable": return "The older host app identity could not be safely verified for this refresh."
+        case "missingExtensionProfile": return "A required app extension has no selected provisioning profile."
+        case "unexpectedProfileKeys": return "The profile selection contains unexpected app identities."
+        case "inconsistentProfileUUID": return "The same profile UUID refers to conflicting profile contents."
+        case "unexpectedProfileUUID": return "The profile selection contains an unexpected profile UUID."
+        default: break
+        }
+        if sourceStep == .certificateValidation, signingContext["refresh_failure_kind"] == "certificateVerificationUnavailable" {
+            return "Certificate verification is unavailable. This does not mean the certificate was revoked. Check the connection and review this app’s verification status."
+        }
         switch localRefreshPrecondition {
         case "missingTargetAppBundle":
             return "SideStore could not prepare provisioning profiles because the target app bundle was missing from the refresh context."
@@ -15255,6 +16221,9 @@ public struct CombinedFailure: Error, LocalizedError {
         return nil
     }
     private var localRefreshRecovery: String? {
+        if refreshSelectionPrecondition != nil {
+            return "This target stopped before profile installation. Copy Diagnostics to check its profile selection. Do not reset account or VPN settings based on this error alone."
+        }
         switch localRefreshPrecondition {
         case "unresolvedAppGroupPlaceholder":
             return "Check the app's signing entitlements and build configuration. Copy Diagnostics before retrying with a corrected build."
@@ -15267,7 +16236,42 @@ public struct CombinedFailure: Error, LocalizedError {
         }
         return nil
     }
+    public var isTerminalDatabaseStartupFailure: Bool {
+        guard let safeCause else { return false }
+        return stage == .serviceReadiness && code == .failed && retryable == false &&
+            [.databaseLayoutBlocked, .databaseLayoutConflict, .databaseAppGroupUnavailable,
+             .databasePersistenceFailed, .databaseStartupFailed, .databaseHostBundleUnavailable, .databaseHostProfileUnavailable, .databaseModelUnrecognized, .databaseMigrationPathUnavailable, .databaseMigrationFailed, .databaseSaveFailed].contains(safeCause)
+    }
+    private var databaseStartupMessage: String? {
+        guard isTerminalDatabaseStartupFailure else { return nil }
+        switch safeCause {
+        case .databaseLayoutBlocked:
+            return "SideStore stopped startup because its private data layout could not be verified."
+        case .databaseLayoutConflict:
+            return "SideStore stopped startup because conflicting saved data locations were found."
+        case .databaseAppGroupUnavailable:
+            return "SideStore could not access its required shared storage."
+        case .databasePersistenceFailed:
+            return "SideStore could not open or prepare its saved database."
+        case .databaseStartupFailed:
+            return "SideStore database startup failed before readiness."
+        case .databaseHostBundleUnavailable:
+            return "SideStore could not read the installed host application bundle."
+        case .databaseHostProfileUnavailable:
+            return "SideStore could not read the host application provisioning profile."
+        case .databaseModelUnrecognized:
+            return "This build does not recognize the saved database model."
+        case .databaseMigrationPathUnavailable:
+            return "No supported migration path was found for the saved database."
+        case .databaseMigrationFailed:
+            return "Database migration reported a failure. The saved data state needs review."
+        case .databaseSaveFailed:
+            return "SideStore could not save its database changes during startup."
+        default: return nil
+        }
+    }
     public var message: String {
+        if let startup = databaseStartupMessage { return startup }
         if let message = V3AccountOperationError.remoteIdentityMessage(signingContext["typed_error"]) { return message }
         if signingContext["typed_error"] == "anisetteIdentityStateInvalid" { return LCAnisettePairError.safeMessage }
         if operation == "delete", code == .timedOut {
@@ -15289,6 +16293,8 @@ public struct CombinedFailure: Error, LocalizedError {
         if code == .timedOut { return "SideStore could not \(timeoutAction) in time while \(timeoutContext)." }
         if let local = localRefreshMessage { return local }
         if let safeCause {            switch safeCause {
+            case .databaseLayoutBlocked, .databaseLayoutConflict, .databaseAppGroupUnavailable, .databasePersistenceFailed, .databaseStartupFailed, .databaseHostBundleUnavailable, .databaseHostProfileUnavailable, .databaseModelUnrecognized, .databaseMigrationPathUnavailable, .databaseMigrationFailed, .databaseSaveFailed:
+                break
             case .networkConnectionLost: return "The network connection was lost during \(operation)."
             case .networkTimedOut: return "The network request timed out during \(operation)."
             case .networkUnavailable: return "A network connection was unavailable during \(operation)."
@@ -15486,6 +16492,9 @@ public struct CombinedFailure: Error, LocalizedError {
     }
 
     public var recovery: String {
+        if isTerminalDatabaseStartupFailure {
+            return "Open Operation Logs and copy the startup diagnostics. Keep the existing app and its data; do not delete, reset, or move its database as a workaround."
+        }
         if let recovery = V3AccountOperationError.remoteIdentityRecovery(signingContext["typed_error"]) { return recovery }
         if signingContext["typed_error"] == "anisetteIdentityStateInvalid" { return LCAnisettePairError.recovery }
         if let local = localRefreshRecovery { return local }
@@ -15498,6 +16507,8 @@ public struct CombinedFailure: Error, LocalizedError {
            safeCause != .responseTooLarge, let catalog = catalogFailureRecovery { return catalog }
         if let safeCause {
             switch safeCause {
+            case .databaseLayoutBlocked, .databaseLayoutConflict, .databaseAppGroupUnavailable, .databasePersistenceFailed, .databaseStartupFailed, .databaseHostBundleUnavailable, .databaseHostProfileUnavailable, .databaseModelUnrecognized, .databaseMigrationPathUnavailable, .databaseMigrationFailed, .databaseSaveFailed:
+                break
             case .networkConnectionLost, .networkTimedOut, .networkUnavailable:
                 return "Check the network used by this request, then retry when the connection is stable. If a device operation still fails, run Connection Check."
             case .anisetteServerUnavailable:
@@ -15664,6 +16675,8 @@ public struct CombinedFailure: Error, LocalizedError {
     }
     public var safeMessage: String { messageWithoutDiagnosticCode + "\n" + diagnosticLabel }
     private var messageWithoutDiagnosticCode: String {
+        // A validated finite selection guard is a safe local observation, not a raw error.
+        if refreshSelectionPrecondition != nil, let local = localRefreshMessage { return local }
         if operation == "refresh", safeCause == nil {
             return "Refresh failed during \(stage.rawValue), but no safe underlying cause was available."
         }
@@ -15682,8 +16695,8 @@ public struct CombinedFailure: Error, LocalizedError {
            ["recorded", "trimmed", "rejected", "notRecorded"].contains(state) {
             authenticationState = " auth_diagnostic_state=\(state)"
         } else { authenticationState = "" }
-        let signingDetails = signingContext.filter { $0.key != V3TemporaryAnisetteTrace.contextKey && $0.key != V3TemporaryADIConsumption.contextKey && $0.key != V3LoginDiagnosticSnapshot.contextKey && $0.key != V3ConstructorFaultDiagnostic.contextKey && $0.key != V3AuthenticationRequestSnapshot.contextKey && $0.key != V3AuthenticationHeaderProvenance.contextKey && $0.key != V3AuthenticationProviderObservation.contextKey && $0.key != V3AuthenticationDiagnostics.stateKey && $0.key != V3ProvisioningCauseDiagnostic.contextKey }.sorted(by: { $0.key < $1.key }).map { " \($0.key)=\($0.value)" }.joined()
-        return "schema=1 diagnostic_code=\(diagnosticCode) builder_commit=\(V3DiagnosticBuild.commit) operation=\(operation) stage=\(stage.rawValue) code=\(code.rawValue) correlation=\(correlationID) underlying_domain=\(underlyingDomain) underlying_code=\(displayedUnderlyingCode) retryable=\(retryable.map(String.init) ?? "unknown") source_step=\(sourceStep?.rawValue ?? "unknown") safe_cause=\(safeCause?.rawValue ?? "unknown")" + signingDetails + authenticationState + (signingContext[V3ProvisioningCauseDiagnostic.contextKey].flatMap(V3ProvisioningCauseDiagnostic.init(encoded:))?.technicalDetails ?? "") + (signingContext[V3ConstructorFaultDiagnostic.contextKey].flatMap(V3ConstructorFaultDiagnostic.init(encoded:))?.technicalDetails ?? "") + installVerdict + requestContextSuffix + (launchContext?.technicalDetails ?? "") + (temporaryAnisetteTrace?.technicalDetails ?? "") + (signingContext[V3TemporaryADIConsumption.contextKey].flatMap(V3TemporaryADIConsumption.init(encoded:))?.technicalDetails ?? "") + (signingContext[V3LoginDiagnosticSnapshot.contextKey].flatMap(V3LoginDiagnosticSnapshot.init(encoded:))?.technicalDetails ?? "") + (operation == "signIn" ? V3AuthenticationDiagnostics.technicalDetails(signingContext) : "")
+        let signingDetails = signingContext.filter { $0.key != V3CMSSignerDiagnostic.contextKey && $0.key != V3TemporaryAnisetteTrace.contextKey && $0.key != V3TemporaryADIConsumption.contextKey && $0.key != V3LoginDiagnosticSnapshot.contextKey && $0.key != V3ConstructorFaultDiagnostic.contextKey && $0.key != V3AuthenticationRequestSnapshot.contextKey && $0.key != V3AuthenticationHeaderProvenance.contextKey && $0.key != V3AuthenticationProviderObservation.contextKey && $0.key != V3AuthenticationDiagnostics.stateKey && $0.key != V3ProvisioningCauseDiagnostic.contextKey }.sorted(by: { $0.key < $1.key }).map { " \($0.key)=\($0.value)" }.joined()
+        return "schema=1 diagnostic_code=\(diagnosticCode) builder_commit=\(V3DiagnosticBuild.commit) operation=\(operation) stage=\(stage.rawValue) code=\(code.rawValue) correlation=\(correlationID) underlying_domain=\(underlyingDomain) underlying_code=\(displayedUnderlyingCode) retryable=\(retryable.map(String.init) ?? "unknown") source_step=\(sourceStep?.rawValue ?? "unknown") safe_cause=\(safeCause?.rawValue ?? "unknown")" + signingDetails + (signingContext[V3CMSSignerDiagnostic.contextKey].flatMap(V3CMSSignerDiagnostic.init(encoded:))?.technicalDetails ?? "") + authenticationState + (signingContext[V3ProvisioningCauseDiagnostic.contextKey].flatMap(V3ProvisioningCauseDiagnostic.init(encoded:))?.technicalDetails ?? "") + (signingContext[V3ConstructorFaultDiagnostic.contextKey].flatMap(V3ConstructorFaultDiagnostic.init(encoded:))?.technicalDetails ?? "") + installVerdict + requestContextSuffix + (launchContext?.technicalDetails ?? "") + (temporaryAnisetteTrace?.technicalDetails ?? "") + (signingContext[V3TemporaryADIConsumption.contextKey].flatMap(V3TemporaryADIConsumption.init(encoded:))?.technicalDetails ?? "") + (signingContext[V3LoginDiagnosticSnapshot.contextKey].flatMap(V3LoginDiagnosticSnapshot.init(encoded:))?.technicalDetails ?? "") + (operation == "signIn" ? V3AuthenticationDiagnostics.technicalDetails(signingContext) : "")
     }
     public var temporaryAnisetteTrace: V3TemporaryAnisetteTrace? {
         signingContext[V3TemporaryAnisetteTrace.contextKey].flatMap(V3TemporaryAnisetteTrace.init(encoded:))
@@ -16244,7 +17257,7 @@ public struct V3ProvisioningCauseDiagnostic {
     public let rows: [Row]
 
     public static let cases: [String: Set<String>] = [
-        "operation": ["noInstalledApps", "noSources", "notAuthenticated", "timedOut", "unableToConnectSideJIT", "unableToRespondSideJITDevice", "unknownResult", "cacheClearError", "certificateExpired", "certificateRevoked", "customCertificateExpired", "customCertificateRevoked", "forbidden", "invalidApp", "invalidPairingFile", "invalidParameters", "invalidResponse", "invalidVPN", "minimuxerNotStarted", "missingAppBundle", "missingAppGroup", "missingInfoPlist", "missingProvisioningProfile", "missingUpdate", "noConnection", "noDevice", "noVPN", "notReachable", "openAppFailed", "pairingNotComplete", "pledgeInactive", "SideJITIssue", "unknownUDID", "unknown", "appNotFound", "invalidOperationContext", "maximumAppIDLimitReached", "sourceNotAdded", "serverNotFound", "connectionFailed", "provisioningError", "certificateChanged"],
+        "operation": ["noInstalledApps", "noSources", "notAuthenticated", "timedOut", "unableToConnectSideJIT", "unableToRespondSideJITDevice", "unknownResult", "cacheClearError", "certificateExpired", "certificateRevoked", "certificateVerificationUnavailable", "customCertificateExpired", "customCertificateRevoked", "forbidden", "invalidApp", "invalidPairingFile", "invalidParameters", "invalidResponse", "invalidVPN", "minimuxerNotStarted", "missingAppBundle", "missingAppGroup", "missingInfoPlist", "missingProvisioningProfile", "missingUpdate", "noConnection", "noDevice", "noVPN", "notReachable", "openAppFailed", "pairingNotComplete", "pledgeInactive", "SideJITIssue", "unknownUDID", "unknown", "appNotFound", "invalidOperationContext", "maximumAppIDLimitReached", "sourceNotAdded", "serverNotFound", "connectionFailed", "provisioningError", "certificateChanged"],
         "minimuxer": ["noDevice", "noConnection", "notReachable", "noVPN", "invalidVPN", "invalidPairing", "notStarted", "pairingNotLoaded", "connectionModeNotConfigured", "createCoreDevice", "createLockdown", "getLockdownValue", "connect", "noService", "other"],
         "portal": ["unknown", "invalidParameters", "incorrectCredentials", "noTeams", "appSpecificPasswordRequired", "invalidDeviceID", "deviceAlreadyRegistered", "invalidCertificateRequest", "certificateDoesNotExist", "invalidAppIDName", "invalidBundleIdentifier", "bundleIdentifierUnavailable", "appIDDoesNotExist", "maximumAppIDLimitReached", "invalidAppGroup", "appGroupDoesNotExist", "invalidProvisioningProfileIdentifier", "provisioningProfileDoesNotExist", "requiresTwoFactorAuthentication", "userCancelled", "incorrectVerificationCode", "authenticationHandshakeFailed", "invalidAnisetteData", "tooManyCertificates", "tooManyAttempts", "accountRepairRequired", "invalid2FAResponse"],
         "server": ["badServerResponse", "invalidResponseFormat", "missingKey", "underlyingError"],
@@ -16604,8 +17617,9 @@ public enum V3AuthenticationDiagnostics {
     public static func boundingWire(_ supplied: [String: Any]) -> [String: Any] {
         guard let raw = supplied["signingContext"] as? [String: String], !observationKeys.isDisjoint(with: raw.keys) else { return supplied }
         var fields = sanitizingContext(raw)
-        if fields[stateKey] == nil { fields[stateKey] = "recorded" }
+        // Adding the observer state is bookkeeping, not loss of diagnostic evidence.
         var trimmed = fields != raw
+        if fields[stateKey] == nil { fields[stateKey] = "recorded" }
         for key in ancillary where fields.count > 20 { if removeAncillary(key, from: &fields) { trimmed = true } }
         var result = supplied; result["signingContext"] = fields
         let beforeTrace = fields[V3LoginDiagnosticSnapshot.contextKey]
@@ -17774,6 +18788,18 @@ extension CombinedFailure.Code {
 extension CombinedFailure.SafeCause {
     fileprivate var diagnosticToken: String {
         switch self {
+        case .databaseLayoutBlocked: return "F69"
+        case .databaseLayoutConflict: return "F70"
+        case .databaseAppGroupUnavailable: return "F71"
+        case .databasePersistenceFailed: return "F72"
+        case .databaseStartupFailed: return "F73"
+        case .databaseHostBundleUnavailable: return "F74"
+        case .databaseHostProfileUnavailable: return "F75"
+        case .databaseModelUnrecognized: return "F76"
+        case .databaseMigrationPathUnavailable: return "F77"
+        case .databaseMigrationFailed: return "F78"
+        case .databaseSaveFailed: return "F79"
+
         case .networkConnectionLost: return "F01"
         case .networkTimedOut: return "F02"
         case .networkUnavailable: return "F03"

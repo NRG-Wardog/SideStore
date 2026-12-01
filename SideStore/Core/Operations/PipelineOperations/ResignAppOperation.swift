@@ -21,7 +21,12 @@ final class ResignAppOperation: BasePipelineOperation<InstallAppOperationContext
         }
         try await super.executePreconditionCheck(parentProgress: parentProgress)
         
+        try await context.validateLegacyReplacementAdmission()
         let team = try await AuthManager.shared.getAuthenticatedTeam()
+        try await context.validateLegacyReplacementAdmission()
+        if let binding = context.legacyReplacementBinding, team.identifier != binding.teamID {
+            throw OperationError.invalidParameters("The replacement signing team changed.")
+        }
         guard
             let appBundle = self.context.targetAppBundle,
             let profiles = self.context.provisioningProfiles,
@@ -37,16 +42,22 @@ final class ResignAppOperation: BasePipelineOperation<InstallAppOperationContext
         
         self.setProgress(5)
         
+        try context.validateLegacyReplacementBundle(appBundle, signed: false)
+        try context.validateLegacyReplacementProfiles(profiles)
+        context.validatedReuseMainGeneration = context.validatedReuseMain && context.useMainProfile ? UUID().uuidString : nil
         let effectiveBundleId = self.context.targetBundleIdentifier
         let appBundleURL = try await self.prepareAppBundle(for: appBundle, profiles: profiles, appexBundleIds: context.appexBundleIds ?? [:])
         
         self.setProgress(40)
         
+        try await context.validateLegacyReplacementAdmission()
         let resignedAppURL = try await self.resignAppBundle(at: appBundleURL, team: team, certificate: certificate, profiles: Array(profiles.values))
         guard let resignedAppBundle = ALTApplication(fileURL: resignedAppURL) else {
             throw OperationError.invalidApp(reason: "Could not load resigned app bundle at '\(resignedAppURL.lastPathComponent)'")
         }
         
+        try await context.validateLegacyReplacementAdmission()
+        try context.validateLegacyReplacementBundle(resignedAppBundle, signed: true)
         self.debugLog("[ResignAppOperation] Resigned app \(self.context.bundleIdentifier) to \(resignedAppBundle.bundleIdentifier).")
         self.setProgress(100)
         
@@ -110,7 +121,12 @@ final class ResignAppOperation: BasePipelineOperation<InstallAppOperationContext
         try self.removeMissingAppExtensionReferences(from: appBundle)
         
         for appExtension in appBundle.appExtensions {
-            let updatedAppExBundleId = appExtension.bundleIdentifier.replacingOccurrences(of: targetAppBundle.bundleIdentifier, with: bundleIdentifier)
+            let updatedAppExBundleId: String
+            if context.legacyReplacementBinding != nil {
+                updatedAppExBundleId = try context.legacyReplacementProfileKey(originalID: appExtension.bundleIdentifier)
+            } else {
+                updatedAppExBundleId = appExtension.bundleIdentifier.replacingOccurrences(of: targetAppBundle.bundleIdentifier, with: bundleIdentifier)
+            }
             try self.prepare(appExtension, bundleID: updatedAppExBundleId, profiles: profiles, appexBundleIds: appexBundleIds)
         }
         
@@ -177,6 +193,16 @@ final class ResignAppOperation: BasePipelineOperation<InstallAppOperationContext
         exportedUTIs.append(installedAppUTI)
         infoDictionary[Bundle.Info.exportedUTIs] = exportedUTIs
         
+        if !appBundle.isExtension {
+            // Reserved metadata is set after user plist overrides and sealed by
+            // signing. Each new opted-in payload has a distinct generation.
+            if let generation = context.validatedReuseMainGeneration {
+                infoDictionary[V3ValidatedReuseMainRegistry.generationKey] = generation
+            } else {
+                infoDictionary.removeValue(forKey: V3ValidatedReuseMainRegistry.generationKey)
+            }
+        }
+
         try InfoPlistParser(dictionary: infoDictionary).write(to: appBundle.infoPlistURL)
         
         // Remove _CodeSignature folder (if it exists) because it will be added when resigning and it may have files that aren't overwritten when resigning
@@ -189,8 +215,20 @@ final class ResignAppOperation: BasePipelineOperation<InstallAppOperationContext
     }
     
     private func resignAppBundle(at fileURL: URL, team: ALTTeam, certificate: ALTCertificate, profiles: [ALTProvisioningProfile]) async throws -> URL {
+        try await context.validateLegacyReplacementAdmission()
         let signer = ALTSigner(team: team, certificate: certificate)
-        try await signer.signApp(at: fileURL, provisioningProfiles: profiles, progress: nil)
+        if context.useMainProfile && context.validatedReuseMain {
+            _ = try await signer.signApp(at: fileURL, provisioningProfiles: profiles,
+                extensionStrategy: .reuseMainWhenCompatible,
+                originalExtensionBundleIdentifiers: context.originalExtensionBundleIdentifiers,
+                previouslyReusedExtensionIdentifiers: context.previouslyReusedExtensionIdentifiers,
+                progress: nil)
+        } else if context.validateExtensionSigningCapabilities {
+            _ = try await signer.signApp(at: fileURL, provisioningProfiles: profiles,
+                extensionStrategy: .perExtensionPreservingCapabilities, progress: nil)
+        } else {
+            try await signer.signApp(at: fileURL, provisioningProfiles: profiles, progress: nil)
+        }
         return fileURL
     }
     

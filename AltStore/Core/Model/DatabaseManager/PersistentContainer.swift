@@ -71,6 +71,10 @@ open class PersistentContainer: NSPersistentContainer, @unchecked Sendable {
     open var shouldAddStoresAsynchronously = false
     open var preferredMergePolicy: NSMergePolicy = RelationshipPreservingMergePolicy()
     
+    // Retain the same resource owner used to construct the destination model.
+    // Framework bundles are not included in Bundle.allBundles.
+    private let modelResourceBundle: Bundle?
+
     private let parentBackgroundContexts = NSHashTable<NSManagedObjectContext>.weakObjects()
     private let pendingSaveParentBackgroundContexts = NSHashTable<NSManagedObjectContext>.weakObjects()
     
@@ -90,6 +94,7 @@ open class PersistentContainer: NSPersistentContainer, @unchecked Sendable {
     }
     
     public init(name: String, bundle: Bundle) {
+        self.modelResourceBundle = bundle
         let models = [bundle]
         let managedObjectModel = NSManagedObjectModel.mergedModel(from: models)!
         super.init(name: name, managedObjectModel: managedObjectModel)
@@ -97,6 +102,7 @@ open class PersistentContainer: NSPersistentContainer, @unchecked Sendable {
     }
     
     public override init(name: String, managedObjectModel model: NSManagedObjectModel) {
+        self.modelResourceBundle = nil
         super.init(name: name, managedObjectModel: model)
         initialize()
     }
@@ -146,18 +152,67 @@ open class PersistentContainer: NSPersistentContainer, @unchecked Sendable {
         }
     }
 
+    // Recovery calls this before publishing a new generation. The retained original
+    // is never attached to Core Data, migrated, replaced, or reset here.
+    func validateRecoveryStore(at url: URL, migrateStagedCopy: Bool) throws -> String {
+        var metadata = try NSPersistentStoreCoordinator.metadataForPersistentStore(
+            ofType: NSSQLiteStoreType, at: url, options: [NSReadOnlyPersistentStoreOption: true])
+        if migrateStagedCopy {
+            guard let source = sourceModel(forStoreMetadata: metadata),
+                  !source.entities.flatMap({ $0.attributesByName.values }).contains(where: { $0.allowsExternalBinaryDataStorage }) else {
+                throw V3DatabaseStartupGuardFailure(cause: .databaseModelUnrecognized,
+                    underlying: DatabaseError.migrationFailed(reason: "The previous database model or its external data cannot be safely recovered. The original remains intact."))
+            }
+            guard let description = persistentStoreDescriptions.first else { throw DatabaseRecovery.Failure.unsafeLayout }
+            let originalURL = description.url
+            defer { description.url = originalURL }
+            description.url = url
+            if !managedObjectModel.isConfiguration(withName: description.configuration, compatibleWithStoreMetadata: metadata) {
+                try validateMigrationCompatibility(metadata: metadata, configuration: description.configuration)
+                try _progressivelyMigratePersistentStore(to: managedObjectModel, configuration: description.configuration)
+            }
+            metadata = try NSPersistentStoreCoordinator.metadataForPersistentStore(
+                ofType: NSSQLiteStoreType, at: url, options: [NSReadOnlyPersistentStoreOption: true])
+            guard managedObjectModel.isConfiguration(withName: description.configuration, compatibleWithStoreMetadata: metadata) else {
+                throw DatabaseRecovery.Failure.sqlite
+            }
+            let verifier = NSPersistentStoreCoordinator(managedObjectModel: managedObjectModel)
+            let store = try verifier.addPersistentStore(ofType: NSSQLiteStoreType, configurationName: description.configuration,
+                at: url, options: [NSReadOnlyPersistentStoreOption: true,
+                                  NSMigratePersistentStoresAutomaticallyOption: false,
+                                  NSInferMappingModelAutomaticallyOption: false])
+            defer { try? verifier.remove(store) }
+            let context = NSManagedObjectContext(concurrencyType: .privateQueueConcurrencyType)
+            context.persistentStoreCoordinator = verifier
+            try context.performAndWait {
+                // Force every entity to be readable before publishing the recovery copy.
+                for entity in managedObjectModel.entities where !entity.isAbstract {
+                    guard let name = entity.name else { throw DatabaseRecovery.Failure.sqlite }
+                    let request = NSFetchRequest<NSManagedObject>(entityName: name)
+                    request.includesSubentities = false
+                    request.returnsObjectsAsFaults = false
+                    _ = try context.fetch(request)
+                }
+            }
+        }
+        guard let identity = metadata[NSStoreUUIDKey] as? String, !identity.isEmpty else { throw DatabaseRecovery.Failure.sqlite }
+        return identity
+    }
+
     private func validateMigrationCompatibility(metadata: [String: Any], configuration: String?) throws {
-        guard let sourceModel = NSManagedObjectModel.mergedModel(from: Bundle.allBundles, forStoreMetadata: metadata) else {
-            throw DatabaseError.databaseDowngradeDetected(
-                reason: NSLocalizedString("The database on disk was created with a newer version of SideStore. Downgrading the database schema is not supported. Please update SideStore or reset your database.", comment: "")
-            )
+        guard let sourceModel = self.sourceModel(forStoreMetadata: metadata) else {
+            throw V3DatabaseStartupGuardFailure(cause: .databaseModelUnrecognized,
+                underlying: DatabaseError.databaseDowngradeDetected(
+                    reason: NSLocalizedString("The database on disk was created with a newer version of SideStore. Downgrading the database schema is not supported. Please update SideStore or reset your database.", comment: "")
+                ))
         }
         
         var mappingModel: NSMappingModel?
         guard self.progressiveMigrationManager(forSourceModel: sourceModel, destinationModel: self.managedObjectModel, configuration: configuration, mappingModel: &mappingModel) != nil, mappingModel != nil else {
-            throw DatabaseError.databaseDowngradeDetected(
-                reason: NSLocalizedString("No valid migration path exists to downgrade this database. Please update SideStore or reset your database.", comment: "")
-            )
+            throw V3DatabaseStartupGuardFailure(cause: .databaseMigrationPathUnavailable,
+                underlying: DatabaseError.databaseDowngradeDetected(
+                    reason: NSLocalizedString("No valid migration path exists to downgrade this database. Please update SideStore or reset your database.", comment: "")
+                ))
         }
     }
     
@@ -219,25 +274,29 @@ open class PersistentContainer: NSPersistentContainer, @unchecked Sendable {
             return
         }
         
-        guard let sourceModel = NSManagedObjectModel.mergedModel(from: Bundle.allBundles, forStoreMetadata: sourceMetadata) else {
-            throw DatabaseError.databaseDowngradeDetected(
-                reason: NSLocalizedString("The database on disk was created with a newer version of SideStore. Downgrading the database schema is not supported. Please update SideStore or reset your database.", comment: "")
-            )
+        guard let sourceModel = self.sourceModel(forStoreMetadata: sourceMetadata) else {
+            throw V3DatabaseStartupGuardFailure(cause: .databaseModelUnrecognized,
+                underlying: DatabaseError.databaseDowngradeDetected(
+                    reason: NSLocalizedString("The database on disk was created with a newer version of SideStore. Downgrading the database schema is not supported. Please update SideStore or reset your database.", comment: "")
+                ))
         }
         
         var mappingModel: NSMappingModel?
         guard let migrationManager = self.progressiveMigrationManager(forSourceModel: sourceModel, destinationModel: model, configuration: configuration, mappingModel: &mappingModel), let finalMappingModel = mappingModel else {
-            throw DatabaseError.migrationFailed(
-                reason: NSLocalizedString("Unable to find a valid migration path for the database.", comment: "")
-            )
+            throw V3DatabaseStartupGuardFailure(cause: .databaseMigrationPathUnavailable,
+                underlying: DatabaseError.migrationFailed(
+                    reason: NSLocalizedString("Unable to find a valid migration path for the database.", comment: "")
+                ))
         }
         
         let temporaryFilename = UUID().uuidString + "." + url.pathExtension
         let temporaryDestinationURL = FileManager.default.temporaryDirectory.appendingPathComponent(temporaryFilename)
         
-        try migrationManager.migrateStore(from: url, sourceType: description.type, options: description.options, with: finalMappingModel, toDestinationURL: temporaryDestinationURL, destinationType: description.type, destinationOptions: description.options)
-        
-        try self.persistentStoreCoordinator.replacePersistentStore(at: url, destinationOptions: description.options, withPersistentStoreFrom: temporaryDestinationURL, sourceOptions: description.options, ofType: description.type)
+        try V3DatabaseStartupObservedFailure.observing(.databaseMigrationFailed) {
+            try migrationManager.migrateStore(from: url, sourceType: description.type, options: description.options, with: finalMappingModel, toDestinationURL: temporaryDestinationURL, destinationType: description.type, destinationOptions: description.options)
+
+            try self.persistentStoreCoordinator.replacePersistentStore(at: url, destinationOptions: description.options, withPersistentStoreFrom: temporaryDestinationURL, sourceOptions: description.options, ofType: description.type)
+        }
         
         do {
             try self.persistentStoreCoordinator.destroyPersistentStore(at: temporaryDestinationURL, ofType: description.type, options: description.options)
@@ -248,6 +307,23 @@ open class PersistentContainer: NSPersistentContainer, @unchecked Sendable {
         try self._progressivelyMigratePersistentStore(to: model, configuration: configuration)
     }
     
+    private func sourceModel(forStoreMetadata metadata: [String: Any]) -> NSManagedObjectModel? {
+        if let bundle = self.modelResourceBundle,
+           let model = NSManagedObjectModel.mergedModel(from: [bundle], forStoreMetadata: metadata) {
+            return model
+        }
+        // Preserve the existing discovery fallback, including model-only initializers.
+        return NSManagedObjectModel.mergedModel(from: Bundle.allBundles, forStoreMetadata: metadata)
+    }
+
+    private func modelLookupBundles() -> [Bundle] {
+        let candidates = self.modelResourceBundle.map { [$0] } ?? []
+        var seen = Set<URL>()
+        return (candidates + Bundle.allBundles).filter {
+            seen.insert($0.bundleURL.resolvingSymlinksInPath()).inserted
+        }
+    }
+
     private func progressiveMigrationManager(forSourceModel sourceModel: NSManagedObjectModel, destinationModel: NSManagedObjectModel, configuration: String?, mappingModel: inout NSMappingModel?) -> NSMigrationManager? {
         if let explicit = self.explicitMappingModel(forSourceModel: sourceModel, destinationModel: destinationModel, configuration: configuration) {
             mappingModel = explicit
@@ -273,7 +349,7 @@ open class PersistentContainer: NSPersistentContainer, @unchecked Sendable {
     
     private func managedObjectModelURLs() -> [URL] {
         var modelURLs = [URL]()
-        for bundle in Bundle.allBundles {
+        for bundle in self.modelLookupBundles() {
             if let momdURLs = bundle.urls(forResourcesWithExtension: "momd", subdirectory: nil) {
                 for url in momdURLs {
                     let resourceDirectory = url.lastPathComponent
@@ -290,7 +366,7 @@ open class PersistentContainer: NSPersistentContainer, @unchecked Sendable {
     }
     
     private func explicitMappingModel(forSourceModel sourceModel: NSManagedObjectModel, destinationModel: NSManagedObjectModel, configuration: String?) -> NSMappingModel? {
-        guard let mappingModel = NSMappingModel(from: Bundle.allBundles, forSourceModel: sourceModel, destinationModel: destinationModel) else {
+        guard let mappingModel = NSMappingModel(from: self.modelLookupBundles(), forSourceModel: sourceModel, destinationModel: destinationModel) else {
             return nil
         }
         

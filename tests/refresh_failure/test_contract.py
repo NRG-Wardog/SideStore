@@ -29,10 +29,15 @@ def declaration(source, signature):
 def common(source):
     start = source.index('public struct CombinedRefreshTargetPlan:')
     last = declaration(source, 'public enum V3DiagnosticPresentation {')
-    return 'import Foundation\nimport CoreFoundation\n' + source[start:source.index(last, start) + len(last)]
+    model = source[start:source.index(last, start) + len(last)]
+    # V3AuthDiagnosticExport in the shared model calls this real renderer, whose
+    # declaration lives earlier in AppDelegate outside the contiguous model.
+    # Append only for the standalone fixture; composed wire fixtures own it.
+    policy = declaration(source, 'enum V3AuthFailureDiagnosticsPolicy {')
+    return 'import Foundation\nimport CoreFoundation\n' + model + '\n' + policy + '\n'
 
 
-def generate_source(root):
+def generate_source(root, *, include_verification_support=True):
     """Return production boundary/mapper source and exact input paths, no model/doubles.
 
     Consumers provide CombinedFailure, V3HeadlessPairingFailure, and inert SDK/model
@@ -50,8 +55,16 @@ def generate_source(root):
     pipeline = read('SideStore/Core/Operations/PipelineExecutor.swift')
     step_source = read('SideStore/Core/Operations/OperationStep.swift')
     step_cases = step_source[step_source.index('enum PipelineStep:'):step_source.index('    fileprivate static let stepMap:')]
-    source = '\nprotocol OperationStep: Equatable, Hashable {}\n' + step_cases + '}\n'
-    for signature in ['enum V3RefreshFailureBoundary:', 'func lcRefreshFailureFacts(', 'func lcSafeSigningCause(', 'func lcStructuredSigningFailure(', 'private final class LCSigningHTTPObservation:', 'func lcPortalSigningRequest<T>']:
+    source = '\nimport CryptoKit\nprotocol OperationStep: Equatable, Hashable {}\n' + step_cases + '}\n'
+    source += '\n' + declaration(read('SideStore/Core/Operations/PipelineOperations/RefreshAppOperation.swift'), 'struct V3RefreshSelectionFailure:')
+    refresh = read('SideStore/Core/Operations/PipelineOperations/RefreshAppOperation.swift')
+    source += '\n' + declaration(refresh, 'enum V3PreservationPostDispatchFailure:')
+    # Exact production stored fields/wire support only; profile SDK methods are
+    # unused by error mapping and deliberately excluded from this fixture.
+    if include_verification_support:
+        verification = declaration(refresh, 'struct V3RefreshVerification:')
+        source += '\n' + verification[:verification.index('    static func readProfiles(')] + '}\n'
+    for signature in ['func lcSigningHash(', 'func lcPreservationCertificateFacts(', 'enum V3RefreshFailureBoundary:', 'func lcRefreshFailureFacts(', 'func lcSafeSigningCause(', 'func lcStructuredSigningFailure(', 'private final class LCSigningHTTPObservation:', 'func lcPortalSigningRequest<T>']:
         source += '\n' + declaration(pipeline, signature)
     app_operation = read('SideStore/Core/Operations/AppOperation.swift')
     source += '\n' + app_operation[app_operation.index('enum AppOperation:'):app_operation.index('    func logSummary(')]
@@ -84,16 +97,33 @@ class RefreshFailureContract(unittest.TestCase):
     def test_native_instruction_boundaries_preserve_existing_flow(self):
         profile = self.refresh.split('        do {\n            await CellularRefreshManager.shared.turnOffDataIfNeeded()', 1)[1]
         profile = profile.split('        self.setProgress(80)', 1)[0]
+        # Explanatory comments may change without changing instruction adjacency.
+        profile = '\n'.join(line for line in profile.splitlines() if not line.lstrip().startswith('//'))
         self.assertEqual(profile.count('try await installProvisioningProfiles(p.value.data)'), 1)
         self.assertIn('await CellularRefreshManager.shared.turnOnDataIfNeeded()\n            throw V3RefreshFailureBoundary.provisioningProfileInstallation.preserving(error)', profile)
         self.assertNotIn('retry', profile)
         record = self.refresh.split('        let installedApp: InstalledApp', 1)[1].split('        self.setProgress(100)', 1)[0]
-        self.assertEqual(record.count('try self.updateInstalledApp(for: appBundle, profiles: profiles, in: dbContext)'), 1)
+        self.assertEqual(record.count('try self.updateInstalledApp(profiles: profiles, in: dbContext)'), 1)
         self.assertIn('throw V3RefreshFailureBoundary.refreshRecordUpdate.preserving(error)', record)
         self.assertIn('if error is CancellationError { throw error }', self.pipeline)
         self.assertIn('if case .refresh = appOperation, error is CombinedFailure { throw error }', self.pipeline)
         self.assertIn('if case .refresh = appOperation, sourceStep == nil', self.pipeline)
         self.assertIn('sourceStep = V3RefreshFailureBoundary.pipelineStep(step)?.sourceStep.rawValue', self.pipeline)
+        self.assertIn('case .fetchProvisioningProfiles: sourceStep = "provisioningProfileFetch"', self.pipeline)
+        self.assertIn('(sourceStep == "provisioningProfileFetch" && selection.reason.rawValue.hasPrefix("preservation"))', self.pipeline)
+
+    def test_preservation_certificate_source_is_verified_cache_without_active_fallback(self):
+        branch = declaration(self.pipeline, '                if context.isPreservationRefresh {')
+        self.assertIn('verifiedSerial: context.verifiedRefreshCertificate?.serial', branch)
+        self.assertIn('verifiedDER: context.verifiedRefreshCertificate?.data', branch)
+        self.assertNotIn('targetSigningCertificate', branch)
+        helper = declaration(self.pipeline, 'func lcPreservationCertificateFacts(')
+        self.assertNotIn('targetSigningCertificate', helper)
+        self.assertIn('lcSigningHash(serial)', helper)
+        source, _ = generate_source(ROOT)
+        self.assertIn('import CryptoKit', source)
+        self.assertIn(declaration(self.pipeline, 'func lcSigningHash('), source)
+        self.assertIn(helper, source)
 
     def test_five_finite_boundaries_and_no_mutable_last_step(self):
         boundary = declaration(self.pipeline, 'enum V3RefreshFailureBoundary:')
@@ -110,9 +140,12 @@ class RefreshFailureContract(unittest.TestCase):
         self.assertIn('case .refreshRecordUpdate: return .persistence', boundary)
         classifier = declaration(self.pipeline, 'func lcRefreshFailureFacts(')
         self.assertIn('guard let operation = error as? OperationError else { return [:] }', classifier)
-        for forbidden in ['localizedDescription', 'userInfo', 'String(describing:', 'Mirror(', 'let reason', 'let appName']:
+        for forbidden in ['localizedDescription', 'userInfo', 'String(describing:', 'Mirror(', 'let appName']:
             self.assertNotIn(forbidden, classifier)
-        self.assertIn('facts.merge(lcRefreshFailureFacts(error))', self.pipeline)
+        self.assertIn('facts.merge(lcRefreshFailureFacts(error, sourceStep: sourceStep))', self.pipeline)
+        self.assertIn('certificateError.domain == "V3CertificateVerification", certificateError.code == 6', classifier)
+        self.assertIn('return ["refresh_failure_kind": "certificateVerificationUnavailable"]', classifier)
+        self.assertIn('facts["local_precondition"] = reason', classifier)
 
     def test_existing_markers_win_and_no_new_payload_is_serialized(self):
         wrapper = declaration(self.pipeline, 'func lcStructuredSigningFailure(')
@@ -135,6 +168,36 @@ class RefreshFailureContract(unittest.TestCase):
         self.assertNotIn('enum V3HeadlessPairingFailure {', source)
         self.assertNotIn('@main', source)
         self.assertIn('func refreshBoundaryFixtureCases()', source)
+        self.assertIn('func preservationPostDispatchFixtureCases()', source)
+        self.assertEqual(source.count('struct V3RefreshVerification:'), 1)
+        composed, _ = generate_source(ROOT, include_verification_support=False)
+        self.assertNotIn('struct V3RefreshVerification:', composed)
+        self.assertIn(declaration(self.refresh, 'enum V3PreservationPostDispatchFailure:'), composed)
+        self.assertIn(declaration(self.refresh, 'enum V3PreservationPostDispatchFailure:'), source)
+        self.assertIn('PRESERVATION_POSTDISPATCH_REAL_BRIDGE_PASS', source)
+        self.assertIn('failure.stage == .command && failure.code == .failed', source)
+        self.assertIn('failure.signingContext["local_precondition"] == nil', source)
+        standalone = common(self.shared)
+        policy = declaration(self.shared, 'enum V3AuthFailureDiagnosticsPolicy {')
+        self.assertEqual(standalone.count(policy), 1)
+        self.assertIn('V3AuthFailureDiagnosticsPolicy.render(wire,', standalone)
+        for dependency in ['CombinedFailure', 'V3DiagnosticBuild', 'V3TemporaryAnisetteTrace',
+                           'V3ProvisioningCauseDiagnostic', 'V3ConstructorFaultDiagnostic',
+                           'V3TemporaryADIConsumption', 'V3LoginDiagnosticSnapshot',
+                           'V3AuthenticationDiagnostics']:
+            self.assertRegex(standalone, r"(?:struct|enum) " + dependency + r"(?:\s*[:{])")
+        self.assertNotIn(policy, source)  # Avoid duplicate declarations in composed consumers.
+
+        for required in ['lcRefreshFailureFacts(cmsSelection, sourceStep: "provisioningProfileFetch")',
+                         'lcStructuredSigningFailure(cmsSelection, stage: "signing"',
+                         'getMappedError(for: .refresh(InstalledApp(bundleIdentifier: "com.fixture.cms"',
+                         'let cmsRestored = try roundtrip(cmsMapped)',
+                         'cmsRestored.safeCause == .unknownSigningCause && cmsRestored.signingContext == cmsFacts',
+                         'CMS_SIGNER_REAL_SIGNING_BRIDGE_PASS',
+                         'lcRefreshFailureFacts(origin, sourceStep: "provisioningProfileFetch")',
+                         'APPLE_PROFILE_ORIGIN_REAL_SIGNING_BRIDGE_PASS']:
+            self.assertIn(required, source)
+
         self.assertIn('func certificatePortalBoundaryFixtureCases()', source)
         self.assertTrue(all(path.is_file() for path in inputs.values()))
         portal = declaration(self.shared, '    static func portalCertificates()')
@@ -170,6 +233,12 @@ class RefreshFailureContract(unittest.TestCase):
             result = subprocess.run([str(binary)], capture_output=True, text=True, timeout=30)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertIn('REFRESH_FAILURE_BOUNDARY_PASS', result.stdout)
+            self.assertEqual(result.stdout.splitlines().count('PRESERVATION_POSTDISPATCH_REAL_BRIDGE_PASS'), 1)
+            print('PRESERVATION_POSTDISPATCH_REAL_BRIDGE_PASS')
+            self.assertIn('CMS_SIGNER_REAL_SIGNING_BRIDGE_PASS', result.stdout)
+            print('CMS_SIGNER_REAL_SIGNING_BRIDGE_PASS')
+            self.assertIn('APPLE_PROFILE_ORIGIN_REAL_SIGNING_BRIDGE_PASS', result.stdout)
+            print('APPLE_PROFILE_ORIGIN_REAL_SIGNING_BRIDGE_PASS')
 
 
 if __name__ == '__main__':

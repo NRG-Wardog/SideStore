@@ -30,6 +30,9 @@ final class InstallAppOperation: BasePipelineOperation<InstallAppOperationContex
             debugLog("[InstallAppOperation] execute() took: \(String(format: "%.3fs", elapsed))")
         }
         try await super.executePreconditionCheck(parentProgress: parentProgress)
+        try await context.validateLegacyReplacementAdmission()
+        if let signed = context.resignedAppBundle { try context.validateLegacyReplacementBundle(signed, signed: true) }
+
         
         defer {
             self.removeRefreshedIPA()
@@ -58,6 +61,10 @@ final class InstallAppOperation: BasePipelineOperation<InstallAppOperationContex
         
         self.setProgress(10)
         let authTeam = try await AuthManager.shared.getAuthenticatedTeam()
+        try await context.validateLegacyReplacementAdmission()
+        if let binding = context.legacyReplacementBinding, authTeam.identifier != binding.teamID {
+            throw OperationError.invalidParameters("The replacement installation team changed.")
+        }
         do {
             let installedApp = try await installApp(
                 in: backgroundContext,
@@ -172,11 +179,31 @@ final class InstallAppOperation: BasePipelineOperation<InstallAppOperationContex
         
         self.setProgress(30)
         
+        // Read-only baseline on the same owned batch. It cannot make installation
+        // retryable and an unavailable baseline never fabricates renewed lifetime.
+        let beforeProfiles = isSelfReinstall || isSideBackup ? nil :
+            await V3RefreshVerification.readProfiles(context.readInstalledProvisioningProfiles)
+        let expectedProfiles = resignedAppBundle.allAppBundles.compactMap { $0.provisioningProfile }
+
         // Self-reinstall background suspension
         if isSelfReinstall {
             self.handleSelfReinstallation(for: installedApp)
         }
         
+        // The new read-only baseline may suspend or be cancelled. Recheck the
+        // owned request immediately before the first installation dispatch.
+        try Task.checkCancellation()
+        try context.profileMutationAdmission?()
+        try await context.validateLegacyReplacementAdmission()
+        try context.validateLegacyReplacementBundle(resignedAppBundle, signed: true)
+        let admissionDate = Date()
+        guard certificate.x509.expiryDate > admissionDate,
+              expectedProfiles.allSatisfy({ $0.expirationDate > admissionDate }) else {
+            throw OperationError.invalidParameters("The selected signing lifetime expired before installation began.")
+        }
+        let dispatched = V3RefreshVerification(installAcknowledged: false)
+        context.refreshVerification = dispatched
+        context.recordRefreshVerification?(dispatched)
         // Phase 2: App installation
         if UserDefaults.standard.preferResignedIPA {
             try await installIPA(bundleID)
@@ -184,6 +211,37 @@ final class InstallAppOperation: BasePipelineOperation<InstallAppOperationContex
             try await installAppBundle(bundleID, appName: resignedAppBundle.fileURL.lastPathComponent)
         }
         
+        // Native install acknowledged. Preserve this independently of subsequent
+        // readback or bookkeeping. Self replacement may exit before observation;
+        // only the nonself path below can compare profile-store lifetime here.
+        let acknowledged = V3RefreshVerification()
+        context.refreshVerification = acknowledged
+        context.recordRefreshVerification?(acknowledged)
+
+        if !isSelfReinstall && !isSideBackup {
+            let afterProfiles = await V3RefreshVerification.readProfiles(context.readInstalledProvisioningProfiles)
+            if expectedProfiles.count == resignedAppBundle.allAppBundles.count,
+               let certificateData = certificate.x509.data, !certificateData.isEmpty {
+                let verified = V3RefreshVerification.evaluate(expected: expectedProfiles,
+                    before: beforeProfiles, after: afterProfiles,
+                    certificateSerial: certificate.x509.serialNumber,
+                    certificateExpiry: certificate.x509.expiryDate, certificateData: certificateData)
+                context.refreshVerification = verified
+                context.recordRefreshVerification?(verified)
+            }
+        }
+
+        if !isDifferentSideStore && !isSelfReinstall && !isSideBackup {
+            // Capture what the signer actually installed, separately from the
+            // original source payload. Never write a generation into source cache.
+            let identity = await backgroundContext.perform {
+                self.acknowledgedReuseMainIdentity(for: installedApp, signedBundle: resignedAppBundle,
+                                                  certificate: certificate)
+            }
+            V3ValidatedReuseMainRegistry.didAcknowledgeInstall(identity,
+                original: context.bundleIdentifier, resigned: resignedAppBundle.bundleIdentifier)
+        }
+
         self.setProgress(90)
         
         // Phase 3: Post-install CoreData write — update refreshedDate
@@ -193,10 +251,61 @@ final class InstallAppOperation: BasePipelineOperation<InstallAppOperationContex
             }
         }
         
+        // V3_LEGACY_REPLACEMENT_POST_ACK_SAVE_V1: later cache/cleanup steps may
+        // observe cancellation. Commit the already acknowledged replacement now;
+        // no admission check may abandon this owned accounting after dispatch.
+        if context.legacyReplacementBinding != nil {
+            try await backgroundContext.perform {
+                try V3MutationPersistencePolicy.persistResult(hasChanges: backgroundContext.hasChanges) {
+                    try backgroundContext.save()
+                }
+            }
+        }
+
         self.setProgress(100)
         return installedApp
     }
     
+    // Run on the InstalledApp managed-object queue, only after native ACK.
+    // This records local installation history; it does not read the live device.
+    private func acknowledgedReuseMainIdentity(for app: InstalledApp, signedBundle: ALTApplication,
+                                               certificate: ALTCertificate) -> V3ValidatedReuseMainRegistry.AcknowledgedIdentity? {
+        guard context.validatedReuseMain, context.useMainProfile,
+              app.bundleIdentifier == context.bundleIdentifier,
+              app.resignedBundleIdentifier == signedBundle.bundleIdentifier,
+              let fingerprint = app.appBundleFingerprint, !fingerprint.isEmpty,
+              fingerprint == context.appBundleFingerprint,
+              AppBundleFingerprint.computeOriginalCacheKey(for: app.fileURL) == fingerprint,
+              let sourceDigest = AppBundleFingerprint.compute(for: app.fileURL),
+              let profile = signedBundle.provisioningProfile,
+              let generation = signedBundle.infoPlist[V3ValidatedReuseMainRegistry.generationKey] as? String,
+              let certificateDER = certificate.x509.data, !certificateDER.isEmpty,
+              profile.certificates.contains(where: { $0.data == certificateDER }),
+              let mainApplicationID = signedBundle.entitlements[ALTEntitlement.applicationIdentifier] as? String,
+              mainApplicationID == profile.entitlements[ALTEntitlement.applicationIdentifier] as? String,
+              app.team?.identifier == profile.teamIdentifier else { return nil }
+        var extensionIdentities: [String: String] = [:]
+        for ext in app.appExtensions {
+            guard extensionIdentities.updateValue(ext.resignedBundleIdentifier, forKey: ext.bundleIdentifier) == nil else { return nil }
+        }
+        guard Set(extensionIdentities.values) == Set(signedBundle.appExtensions.map { $0.bundleIdentifier }),
+              extensionIdentities.count == signedBundle.appExtensions.count else { return nil }
+        var reused = Set<String>()
+        for ext in signedBundle.appExtensions {
+            guard ext.provisioningProfile?.data == profile.data,
+                  ext.entitlements[ALTEntitlement.applicationIdentifier] as? String == mainApplicationID,
+                  ext.entitlements[ALTEntitlement(rawValue: "com.apple.developer.team-identifier")] as? String == profile.teamIdentifier else { return nil }
+            reused.insert(ext.bundleIdentifier)
+        }
+        let identity = V3ValidatedReuseMainRegistry.AcknowledgedIdentity(
+            original: app.bundleIdentifier, resigned: app.resignedBundleIdentifier,
+            sourceFingerprint: fingerprint, sourceDigest: sourceDigest,
+            profileUUID: profile.uuid, generation: generation, teamID: profile.teamIdentifier,
+            certificateDER: certificateDER, extensionIdentities: extensionIdentities,
+            reusedExtensionIdentifiers: reused)
+        return identity.isWellFormed ? identity : nil
+    }
+
     private static func isDifferentSideStoreContainer(_ installedApp: InstalledApp, _ resignedAppBundle: ALTApplication) -> Bool {
         return ((installedApp.bundleIdentifier == StoreApp.altstoreAppID) || resignedAppBundle.isAltStoreApp) &&
                 (resignedAppBundle.bundleIdentifier != installedApp.resignedBundleIdentifier)

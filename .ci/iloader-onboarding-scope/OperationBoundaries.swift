@@ -1,13 +1,20 @@
+    // RemoteMac-specific fixture leaves ODA explicitly nil; actual owned context
+    // lifecycle, source admission and commit are covered by .ci/owned-oda.
+    private func v3OwnedODAContextSnapshot() -> OwnedODAAuthenticationContext? { nil }
     // Only surrounding app/database/UI work is synthetic; the methods appended by
     // generate.py are copied unchanged from the candidate source.
     private let v3RemoteAnisetteLock = NSLock()
     private var v3RemoteAnisetteContext: ILoaderRemoteAuthenticationContext?
     private let v3RemoteAnisetteAttempt: FixtureManualAttempt? = nil
+    private let v3DiagnosticProvider: V3DiagnosticProvider?
     let loginDiagnosticTrace = LoginDiagnosticTrace()
     let authenticationDiagnosticTrace = AuthenticationDiagnosticTrace()
     let signInHandler = FixtureHandler()
     let anisetteServerHandler = FixtureHandler()
-    init(context: ILoaderRemoteAuthenticationContext?) { v3RemoteAnisetteContext = context }
+    init(context: ILoaderRemoteAuthenticationContext?, provider: V3DiagnosticProvider? = nil) {
+        v3RemoteAnisetteContext = context
+        v3DiagnosticProvider = provider
+    }
     func verboseLog(_ value: String) {}
     func debugLog(_ value: String) {}
 

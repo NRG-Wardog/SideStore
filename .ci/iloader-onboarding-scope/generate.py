@@ -10,6 +10,7 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 OUTPUTS = ("CandidateOnboarding.swift", "BoundaryDoubles.swift", "RuntimeTests.swift")
 SOURCE_PATHS = (
+    "SideStore/Core/Anisette/V3DiagnosticProviderSequence.swift",
     "SideStore/Core/Operations/StandaloneOperations/SignInOperation.swift",
     "SideStore/Core/Auth/AuthManager.swift",
     "SideStore/Core/Auth/DeveloperPortalProxy.swift",
@@ -85,6 +86,8 @@ def generate(output, sidestore_root=ROOT, sidesign_root=None):
                    "final class V3AuthIdentityStampState:", "enum V3AuthIdentityBindingPolicy {"]:
         parts.append(take(service, anchor))
     parts.append(take("SideStore/Utils/concurrency/TaskChainCoalescer.swift", "actor TaskChainCoalescer {"))
+    for anchor in ["enum V3DiagnosticProvider:", "enum V3DiagnosticProviderRoute {"]:
+        parts.append(take("SideStore/Core/Anisette/V3DiagnosticProviderSequence.swift", anchor))
     provider = take("SideStore/Core/Anisette/AnisetteProvider.swift", "static func fetch(handler:")
     parts.append("enum AnisetteProvider {\n" + provider + "\n" +
                  "private static func fetchRemote(handler: AnisetteServerHandler? = nil) async throws -> ALTAnisetteData {\n" +
@@ -116,7 +119,7 @@ def generate(output, sidestore_root=ROOT, sidesign_root=None):
                  "func fixtureRegister(team: ALTTeam, session: ALTAppleAPISession) async throws -> ALTDevice { try await registerCurrentDevice(for: team, session: session) }\n" +
                  take(op_path, "private func registerCurrentDevice(for team:") + "\n}")
 
-    operation = [take(op_path, a) for a in ["private func v3RemoteContextSnapshot()", "override func cancel()",
+    operation = [take(op_path, a) for a in ["private func v3RemoteContextSnapshot()", "private func v3WithOwnedODA<T>(", "override func cancel()",
                  "override func execute(parentProgress:", "private func getAnisetteData()",
                  "private func signIn(appleID:", "private func provisioningLoop(account:",
                  "private func finalizeAuthentication(result:", "private func fetchTeam(for account:"]]
@@ -137,6 +140,7 @@ def generate(output, sidestore_root=ROOT, sidesign_root=None):
                 "outputs": {name: digest((output / name).read_bytes()) for name in OUTPUTS},
                 "output_closure": list(OUTPUTS), "production_extracts": extracts,
                 "boundary_replacements": ["URLSession type -> inert FakeSession; no HTTP or native provider",
+                    "Owned ODA context snapshot is explicitly nil; actual phase wrapper is extracted, owned lifecycle executes in the separate .ci/owned-oda suite",
                     "Apple authentication and portal response -> synthetic in-memory boundary",
                     "Keychain, defaults and version lookup -> locked in-memory doubles",
                     "SignInOperation pipeline orchestration and certificate-finalization work -> minimal owned drivers; production phase wrappers, execute/cancel and fetchTeam retained",

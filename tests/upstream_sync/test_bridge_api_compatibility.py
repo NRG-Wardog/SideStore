@@ -141,7 +141,10 @@ class SwiftSourceContracts(unittest.TestCase):
         self.assertIn('StandaloneOperationContext(steps: [], dbBackgroundContext: dbContext)', part)
         self.assertIn('return self.performSingleOperation(operation, handler: handler, context: context,', part)
         self.assertIn('context: StandaloneOperationContext', part)
-        self.assertIn('let group = RefreshGroup(context: context)', part)
+        self.assertIn('suppliedGroup: RefreshGroup? = nil', part)
+        self.assertIn('let group = suppliedGroup ?? RefreshGroup(context: context)', part)
+        self.assertIn('guard group.context === context, group.activeTask == nil, group.results.isEmpty', part)
+        self.assertLess(part.index('guard group.context === context'), part.index('group.activeTask = Task.detached'))
         self.assertEqual(part.count('group.activeTask = Task.detached'), 1)
 
     def test_runner_completion_task_and_cancellation_keep_admitted_order(self):
@@ -172,7 +175,10 @@ class SwiftSourceContracts(unittest.TestCase):
     def test_host_calls_keep_shared_context_not_only_database(self):
         single = self.app.split('private func single(id:', 1)[1].split('private func isDeleteCancellationError', 1)[0]
         delete = self.app.split('private func deleteAndReconcile(id:', 1)[1].split('let deadline =', 1)[0]
-        self.assertIn('handler: handler, context: context)', single)
+        self.assertIn('context: context, suppliedGroup: group)', single)
+        self.assertIn('let group = RefreshGroup(context: context)', single)
+        self.assertLess(single.index('session.group = group'), single.index('performSingleOperation(operation'))
+        self.assertLess(single.index('sessions[id] = session'), single.index('performSingleOperation(operation'))
         self.assertIn('handler: handler, context: context', delete)
         self.assertNotIn('dbContext:', single + delete)
         self.assertIn('group.cancel(); group.progress.cancel()', single)

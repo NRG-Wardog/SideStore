@@ -272,9 +272,25 @@ class InstallAppOperationContext: PipelineOperationContext
     var isStoreUpdate: Bool = false
     var targetAppBundle: ALTApplication?
 
+    var legacyReplacementBinding: V3LegacyReplacementBinding?
+
+    var profileMutationAdmission: (() throws -> Void)?
+    var readInstalledProvisioningProfiles: (() async throws -> [Data])?
+    var verifiedRefreshCertificate: (serial: String, data: Data, expiry: Date)?
+    var refreshVerification: V3RefreshVerification?
+    var recordRefreshVerification: ((V3RefreshVerification) -> Void)?
     var provisioningProfiles: [String: ALTProvisioningProfile]?
     var appexBundleIds: [String: String]?
     var useMainProfile = false
+    var isPreservationRefresh = false
+    var preservationRefreshState: V3PreservationRefreshState?
+    var validatedReuseMain = false
+    var validatedReuseMainGeneration: String?
+    // Historical acknowledged installation evidence, never live installed-state proof.
+    var acknowledgedReuseMainIdentity: V3ValidatedReuseMainRegistry.AcknowledgedIdentity?
+    var validateExtensionSigningCapabilities = false
+    var originalExtensionBundleIdentifiers: [String: String] = [:]
+    var previouslyReusedExtensionIdentifiers: Set<String> = []
     var isFinished = false
     var isCellularRefreshGroup: Bool = false
     var groupOperationsCount: Int = 1
@@ -330,6 +346,91 @@ class InstallAppOperationContext: PipelineOperationContext
         }
     }
 
+    // Explicit replacement has its own immutable consent/source binding. These
+    // checks do not treat cached input as proof of the currently installed binary.
+    func validateLegacyReplacementAdmission() async throws {
+        guard let binding = legacyReplacementBinding else { return }
+        try Task.checkCancellation()
+        try profileMutationAdmission?()
+        func checkLocalState() throws {
+            guard handler.legacyReplacementBinding == binding,
+                  bundleIdentifier == binding.originalBundleID,
+                  customBundleIdentifier == binding.customBundleID,
+                  !useMainProfile, !validatedReuseMain,
+                  overrideProvisioningProfile == nil,
+                  let certificate = targetSigningCertificate,
+                  certificate.serialNumber == binding.certificateSerial,
+                  certificate.x509.data == binding.certificateDER,
+                  certificate.x509.expiryDate > Date() else {
+                throw OperationError.invalidParameters("The confirmed replacement identity is no longer available.")
+            }
+        }
+        try checkLocalState()
+        try await handler.validateLegacyReplacementAdmission()
+        try Task.checkCancellation()
+        try profileMutationAdmission?()
+        try checkLocalState()
+    }
+
+    func validateLegacyReplacementBundle(_ bundle: ALTApplication, signed: Bool) throws {
+        guard let binding = legacyReplacementBinding else { return }
+        let expectedMain = signed ? binding.resignedBundleID : binding.originalBundleID
+        let expectedExtensions = Set(signed ? Array(binding.extensionIdentities.values) : Array(binding.extensionIdentities.keys))
+        let actual = bundle.appExtensions.map { $0.bundleIdentifier }
+        guard bundle.bundleIdentifier == expectedMain, actual.count == expectedExtensions.count,
+              Set(actual) == expectedExtensions else {
+            throw OperationError.invalidParameters("The replacement app or extension identity changed.")
+        }
+        if signed {
+            for part in bundle.allAppBundles {
+                guard let profile = part.provisioningProfile,
+                      profile.bundleIdentifier == part.bundleIdentifier,
+                      profile.teamIdentifier == binding.teamID,
+                      profile.expirationDate > Date(),
+                      profile.certificates.contains(where: { $0.serialNumber == binding.certificateSerial && $0.data == binding.certificateDER }),
+                      let signedApplicationID = part.entitlements[ALTEntitlement.applicationIdentifier] as? String,
+                      let profileApplicationID = profile.entitlements[ALTEntitlement.applicationIdentifier] as? String,
+                      !signedApplicationID.isEmpty, signedApplicationID == profileApplicationID,
+                      signedApplicationID.hasSuffix("." + part.bundleIdentifier),
+                      signedApplicationID.count > part.bundleIdentifier.count + 1,
+                      part.entitlements[ALTEntitlement(rawValue: "com.apple.developer.team-identifier")] as? String == binding.teamID,
+                      let signedCertificate = CertificateManager.shared.getSigningCertificate(at: part.fileURL),
+                      signedCertificate.serialNumber == binding.certificateSerial,
+                      signedCertificate.data == binding.certificateDER else {
+                    throw OperationError.invalidParameters("The signed replacement identity could not be verified.")
+                }
+            }
+        }
+    }
+
+    func legacyReplacementProfileKey(originalID: String) throws -> String {
+        guard let binding = legacyReplacementBinding else { return originalID }
+        if originalID == binding.originalBundleID { return targetBundleIdentifier }
+        guard binding.extensionIdentities[originalID] != nil,
+              originalID.hasPrefix(binding.originalBundleID + ".") else {
+            throw OperationError.invalidParameters("The replacement extension is not part of the confirmed input.")
+        }
+        return targetBundleIdentifier + originalID.dropFirst(binding.originalBundleID.count)
+    }
+
+    func validateLegacyReplacementProfiles(_ profiles: [String: ALTProvisioningProfile]) throws {
+        guard let binding = legacyReplacementBinding else { return }
+        var expected = [targetBundleIdentifier: binding.resignedBundleID]
+        for (original, signed) in binding.extensionIdentities {
+            expected[try legacyReplacementProfileKey(originalID: original)] = signed
+        }
+        guard Set(profiles.keys) == Set(expected.keys), Set(profiles.values.map { $0.uuid }).count == profiles.count else {
+            throw OperationError.invalidParameters("Separate profiles are required for every replacement component.")
+        }
+        for (key, signedID) in expected {
+            guard let profile = profiles[key], profile.bundleIdentifier == signedID,
+                  profile.teamIdentifier == binding.teamID, profile.expirationDate > Date(),
+                  profile.certificates.contains(where: { $0.serialNumber == binding.certificateSerial && $0.data == binding.certificateDER }) else {
+                throw OperationError.invalidParameters("The replacement profile does not match the confirmed signing identity.")
+            }
+        }
+    }
+
     // Non-nil when installing from a source.
     @AsyncManaged
     var appVersion: AppVersion?
@@ -355,5 +456,109 @@ class InstallAppOperationContext: PipelineOperationContext
             error: nil,
             dbBackgroundContext: dbBackgroundContext
         )
+    }
+}
+
+// Versioned opt-in is bound to a nonce sealed into the signed main Info.plist,
+// not just a reusable profile UUID. Activation occurs only after confirmed
+// ordinary-app installation. Host self-install remains on the legacy path.
+enum V3ValidatedReuseMainRegistry {
+    // V2 separates acknowledged signed output from the original source cache.
+    // This is history of an installation we observed, not a claim that no external
+    // installer has subsequently changed the device. Live preservation admission
+    // must still reconcile the device's observed identity before profile mutation.
+    struct AcknowledgedIdentity: Codable, Equatable, Sendable {
+        let original: String
+        let resigned: String
+        let sourceFingerprint: String
+        let sourceDigest: String
+        let profileUUID: UUID
+        let generation: String
+        let teamID: String
+        let certificateDER: Data
+        let extensionIdentities: [String: String]
+        let reusedExtensionIdentifiers: Set<String>
+
+        var isWellFormed: Bool {
+            !original.isEmpty && !resigned.isEmpty && !sourceFingerprint.isEmpty &&
+            !sourceDigest.isEmpty && !teamID.isEmpty && !certificateDER.isEmpty &&
+            UUID(uuidString: generation)?.uuidString == generation &&
+            Set(extensionIdentities.values).count == extensionIdentities.count &&
+            extensionIdentities.allSatisfy { originalID, signedID in
+                originalID.hasPrefix(original + ".") && signedID.hasPrefix(resigned + ".")
+            } && reusedExtensionIdentifiers == Set(extensionIdentities.values)
+        }
+    }
+
+    private static let acknowledgedStorageKey = "v3.validated-reuse-main.acknowledged.v2"
+
+    // Called only after native install acknowledgment. A failed/cancelled install
+    // does not replace the previous record. A confirmed non-opt-in install clears
+    // the prior opt-in association, including the old V1 entry.
+    static func didAcknowledgeInstall(_ identity: AcknowledgedIdentity?, original: String, resigned: String) {
+        lock.withLock {
+            var records = acknowledgedRecords().filter { $0.original != original || $0.resigned != resigned }
+            if let identity, identity.isWellFormed,
+               identity.original == original, identity.resigned == resigned {
+                records.append(identity)
+            }
+            if let data = try? JSONEncoder().encode(records) {
+                UserDefaults.standard.set(data, forKey: acknowledgedStorageKey)
+            } else {
+                // Failed serialization must not leave stale evidence authorized.
+                UserDefaults.standard.removeObject(forKey: acknowledgedStorageKey)
+            }
+            let base = prefix(original: original, resigned: resigned)
+            let old = (UserDefaults.standard.stringArray(forKey: storageKey) ?? []).filter { !$0.hasPrefix(base) }
+            UserDefaults.standard.set(old, forKey: storageKey)
+        }
+    }
+
+    static func acknowledgedIdentity(original: String, resigned: String,
+                                     sourceFingerprint: String?, sourceDigest: String?,
+                                     teamID: String?, extensionIdentities: [String: String]) -> AcknowledgedIdentity? {
+        guard let sourceFingerprint, let sourceDigest, let teamID else { return nil }
+        return lock.withLock {
+            let matches = acknowledgedRecords().filter { $0.original == original && $0.resigned == resigned }
+            guard matches.count == 1, let identity = matches.first, identity.isWellFormed,
+                  identity.sourceFingerprint == sourceFingerprint, identity.sourceDigest == sourceDigest,
+                  identity.teamID == teamID, identity.extensionIdentities == extensionIdentities else { return nil }
+            return identity
+        }
+    }
+
+    private static func acknowledgedRecords() -> [AcknowledgedIdentity] {
+        guard let data = UserDefaults.standard.data(forKey: acknowledgedStorageKey),
+              let records = try? JSONDecoder().decode([AcknowledgedIdentity].self, from: data) else { return [] }
+        return records
+    }
+
+    // V1 API is retained only for existing tests/old storage compatibility. No V1
+    // record can authorize a V2 acknowledgedIdentity lookup or is auto-migrated.
+    static let generationKey = "NRGValidatedReuseMainGenerationV1"
+    private static let lock = NSLock()
+    private static let storageKey = "v3.validated-reuse-main.v1"
+    private static func prefix(original: String, resigned: String) -> String { original + "|" + resigned + "|" }
+    private static func record(original: String, resigned: String, profileUUID: UUID?, generation: String?) -> String? {
+        guard let profileUUID, let generation, UUID(uuidString: generation)?.uuidString == generation else { return nil }
+        return prefix(original: original, resigned: resigned) + profileUUID.uuidString + "|" + generation
+    }
+    static func contains(original: String, resigned: String, profileUUID: UUID?, generation: String?) -> Bool {
+        guard let record = record(original: original, resigned: resigned, profileUUID: profileUUID, generation: generation) else { return false }
+        return lock.withLock { (UserDefaults.standard.stringArray(forKey: storageKey) ?? []).contains(record) }
+    }
+    static func hasAssociation(original: String, resigned: String) -> Bool {
+        lock.withLock {
+            let base = prefix(original: original, resigned: resigned)
+            return (UserDefaults.standard.stringArray(forKey: storageKey) ?? []).contains { $0.hasPrefix(base) }
+        }
+    }
+    static func didInstall(original: String, resigned: String, profileUUID: UUID?, generation: String?) {
+        lock.withLock {
+            let base = prefix(original: original, resigned: resigned)
+            var records = (UserDefaults.standard.stringArray(forKey: storageKey) ?? []).filter { !$0.hasPrefix(base) }
+            if let record = record(original: original, resigned: resigned, profileUUID: profileUUID, generation: generation) { records.append(record) }
+            UserDefaults.standard.set(records, forKey: storageKey)
+        }
     }
 }

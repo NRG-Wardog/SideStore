@@ -15,6 +15,13 @@ import AnisetteKit
 import Minimuxer
 import MinimuxerCommon
 
+// CoreData/SideSign objects remain confined to the existing sign-in operation.
+// This box only transfers the completed value out of its joined timeout group.
+private struct V3DiagnosticSignInValue: @unchecked Sendable {
+    let account: ALTAccount
+    let session: ALTAppleAPISession
+}
+
 struct SignInResult {
     let team: ALTTeam
     let certificate: ALTCertificate?
@@ -36,6 +43,42 @@ final class SignInOperation: BaseStandaloneOperation<StandaloneOperationContext,
     private var v3RemoteAnisetteContext: ILoaderRemoteAuthenticationContext?
     private var v3RemoteAnisetteAttempt: V3RemoteAnisetteAttempt?
     private var v3AnisetteRouteResolved = false
+    private var v3DiagnosticAttemptClock: V3DiagnosticAttemptClock?
+    private var v3DiagnosticIdentityStamp: String?
+    private var v3DiagnosticCommittedIdentityStamp: String?
+    private var v3DiagnosticProvider: V3DiagnosticProvider?
+    private var v3OwnedODAAttempt: V3OwnedODAAttempt?
+    private var v3OwnedODAIdentityStamp: String?
+    private var v3OwnedODASource: String?
+
+    private func v3OwnedODAContextSnapshot() -> OwnedODAAuthenticationContext? {
+        v3RemoteAnisetteLock.withLock { v3OwnedODAAttempt?.context }
+    }
+    private func v3OwnedODASourceUnchanged() -> Bool {
+        guard let captured = v3RemoteAnisetteLock.withLock({ v3OwnedODASource }) else { return false }
+        return V3OwnedODASourceEligibility.selectionMatches(captured: captured,
+            current: UserDefaults.standard.menuAnisetteList)
+    }
+    private func v3OwnedODAIsAuthorized() -> Bool {
+        let stamp = v3RemoteAnisetteLock.withLock { v3OwnedODAIdentityStamp }
+        return !isCancelled && v3OwnedODASourceUnchanged() && AuthManager.shared.v3IdentityIsStable &&
+            stamp != nil && stamp == AuthManager.shared.v3IdentityStamp
+    }
+    private func v3PrepareOwnedODA(identityStamp: String, configuredSource: String) async throws {
+        v3RemoteAnisetteLock.withLock { v3OwnedODAIdentityStamp = identityStamp; v3OwnedODASource = configuredSource }
+        let attempt = try await V3OwnedODAAttempt(configuredSource: configuredSource, isAuthorized: { [weak self] in
+            self?.v3OwnedODAIsAuthorized() == true
+        })
+        v3RemoteAnisetteLock.withLock { v3OwnedODAAttempt = attempt }
+        if isCancelled || Task.isCancelled || !v3OwnedODAIsAuthorized() {
+            attempt.context.invalidate()
+            await attempt.context.finish()
+            throw CancellationError()
+        }
+    }
+    private func v3WithOwnedODA<T>(_ body: () async throws -> T) async rethrows -> T {
+        try await OwnedODAAuthentication.$current.withValue(v3OwnedODAContextSnapshot(), operation: body)
+    }
     
     let signInHandler: SignInHandler
     let anisetteServerHandler: AnisetteServerHandler
@@ -139,19 +182,27 @@ final class SignInOperation: BaseStandaloneOperation<StandaloneOperationContext,
     override func cancel() {
         super.cancel()
         v3RemoteContextSnapshot()?.invalidate()
+        v3OwnedODAContextSnapshot()?.invalidate()
     }
     
     // Main Pipeline Execution
     override func execute(parentProgress: Progress?) async throws -> SignInResult {
         // Invalidation deliberately retains the selected context: it must throw,
         // never turn a cancelled remote attempt into the default local route.
-        defer { v3RemoteContextSnapshot()?.invalidate() }
+        defer {
+            v3RemoteContextSnapshot()?.invalidate()
+            v3OwnedODAContextSnapshot()?.invalidate()
+        }
         return try await withTaskCancellationHandler {
             try await LoginDiagnosticTrace.$current.withValue(loginDiagnosticTrace) {
                 try await AuthenticationDiagnosticTrace.$current.withValue(authenticationDiagnosticTrace) {
                     try await v3LoginStage(.login) {
                         var result = try await ILoaderRemoteAuthentication.$current.withValue(self.v3RemoteContextSnapshot()) {
-                            try await self.executeLoginPipeline(parentProgress: parentProgress)
+                            try await V3DiagnosticProviderRoute.$current.withValue(self.v3DiagnosticProvider) {
+                                try await self.v3WithOwnedODA {
+                    try await self.executeLoginPipeline(parentProgress: parentProgress)
+                }
+                            }
                         }
                         if let attempt = self.v3RemoteAnisetteAttempt {
                             result.v3RemoteIdentityHandoff = try await attempt.handoff()
@@ -162,6 +213,7 @@ final class SignInOperation: BaseStandaloneOperation<StandaloneOperationContext,
             }
         } onCancel: {
             self.v3RemoteContextSnapshot()?.invalidate()
+            self.v3OwnedODAContextSnapshot()?.invalidate()
         }
     }
 
@@ -290,7 +342,14 @@ final class SignInOperation: BaseStandaloneOperation<StandaloneOperationContext,
             await self.signInHandler.handleSignInResult(.success(silentResult))
         }
         try self.v3RemoteContextSnapshot()?.checkActive()
-        v3LoginStageSync(.sessionCommit) { AuthManager.shared.v3ReplaceSession(session) }
+        try self.v3OwnedODAContextSnapshot()?.checkActive()
+        if let committedStamp = v3DiagnosticCommittedIdentityStamp {
+            guard AuthManager.shared.v3InstallSessionIfCurrent(session, capturedStamp: committedStamp) else {
+                throw V3DiagnosticSequenceStopped()
+            }
+        } else {
+            v3LoginStageSync(.sessionCommit) { AuthManager.shared.v3ReplaceSession(session) }
+        }
         self.v3RemoteAnisetteAttempt?.authorization?.adoptOwnedTransition(
             appleID: account.appleID, dsid: session.dsid, token: session.authToken)
 
@@ -309,8 +368,12 @@ final class SignInOperation: BaseStandaloneOperation<StandaloneOperationContext,
     {
         // Continue only this explicitly selected attempt through its onboarding work.
         try await ILoaderRemoteAuthentication.$current.withValue(self.v3RemoteContextSnapshot()) {
-            try await v3LoginStage(.provisioning) {
-                try await self.performProvisioningLoop(account: account, session: session, reportProgress: reportProgress)
+            try await V3DiagnosticProviderRoute.$current.withValue(self.v3DiagnosticProvider) {
+                try await v3LoginStage(.provisioning) {
+                    try await self.v3WithOwnedODA {
+                    try await self.performProvisioningLoop(account: account, session: session, reportProgress: reportProgress)
+                }
+                }
             }
         }
     }
@@ -532,6 +595,14 @@ final class SignInOperation: BaseStandaloneOperation<StandaloneOperationContext,
             }
             let (appleID, password) = credentials
             if self.isCancelled { throw OperationError.cancelled }
+            if let diagnosticHandler = handler as? V3HeadlessAuthHandler,
+               let plan = await diagnosticHandler.diagnosticProviderPlan {
+                let result = try await diagnosticAuthentication(appleID: appleID, password: password,
+                    plan: plan, handler: diagnosticHandler)
+                await handler.handleSignInResult(.success(result))
+                self.requiresPostAuthFlow = true
+                return result
+            }
             try await self.v3ResolveAnisetteRouteAfterCredentials()
             
             do {
@@ -563,6 +634,167 @@ final class SignInOperation: BaseStandaloneOperation<StandaloneOperationContext,
         }
     }
     
+    // Bounded full authentication attempts. Provisioning deliberately happens
+    // after this function and never rotates providers following a session commit.
+    private func diagnosticAuthentication(appleID: String, password: String,
+        plan: V3DiagnosticProviderPlan, handler: V3HeadlessAuthHandler) async throws
+        -> (account: ALTAccount, session: ALTAppleAPISession) {
+        guard v3RequireInteractiveCredentials, v3ReauthenticateAppleID == nil,
+              !v3ForceProvisioningRetry, !v3FinishPendingCertificateActivation else {
+            throw ILoaderRemoteError.consentRequired
+        }
+        var sequence = V3DiagnosticProviderSequence(plan: plan)
+        guard var attempt = sequence.start(now: ProcessInfo.processInfo.systemUptime) else {
+            throw V3DiagnosticSequenceStopped()
+        }
+        let identityStamp = AuthManager.shared.v3IdentityStamp
+        v3DiagnosticIdentityStamp = identityStamp
+        while true {
+            try Task.checkCancellation()
+            guard !isCancelled, AuthManager.shared.v3IdentityIsStable,
+                  identityStamp == AuthManager.shared.v3IdentityStamp else {
+                throw V3DiagnosticSequenceStopped()
+            }
+            // Only this explicit new attempt may replace an invalidated context.
+            if let owned = v3OwnedODAContextSnapshot() { await owned.finish() }
+            v3RemoteAnisetteLock.withLock { v3OwnedODAAttempt = nil; v3OwnedODAIdentityStamp = nil; v3OwnedODASource = nil }
+            v3RemoteContextSnapshot()?.invalidate()
+            v3RemoteAnisetteLock.withLock {
+                v3RemoteAnisetteContext = nil
+                v3RemoteAnisetteAttempt = nil
+            }
+            if attempt.provider == .remoteMac {
+                let remote = try V3RemoteIdentityContinuity.manualAttempt()
+                v3RemoteAnisetteLock.withLock {
+                    v3RemoteAnisetteAttempt = remote
+                    v3RemoteAnisetteContext = remote.context
+                }
+            }
+            if attempt.provider == .onDevice {
+                let source = try await handler.ownedODASourceForAttempt()
+                try await v3PrepareOwnedODA(identityStamp: identityStamp, configuredSource: source)
+            }
+            // cancel() may have run between clearing the old route and installing
+            // this one. Retain the revoked sentinel and never admit new work.
+            if isCancelled || Task.isCancelled {
+                v3RemoteContextSnapshot()?.invalidate()
+                v3OwnedODAContextSnapshot()?.invalidate()
+                if let owned = v3OwnedODAContextSnapshot() { await owned.finish() }
+                throw CancellationError()
+            }
+            v3AnisetteRouteResolved = true
+            v3DiagnosticProvider = attempt.provider
+            let clock = V3DiagnosticAttemptClock()
+            v3DiagnosticAttemptClock = clock
+            await handler.setDiagnosticAttemptClock(clock)
+            await handler.recordDiagnosticProvider(attempt.provider, outcome: "working")
+            do {
+                let provider = attempt.provider
+                let result = try await withThrowingTaskGroup(of: V3DiagnosticSignInValue.self) { group in
+                    group.addTask {
+                        try await V3DiagnosticProviderRoute.$current.withValue(provider) {
+                            guard !self.isCancelled, !Task.isCancelled else { throw CancellationError() }
+                            let result = try await self.signIn(appleID: appleID, password: password)
+                            return V3DiagnosticSignInValue(account: result.0, session: result.1)
+                        }
+                    }
+                    group.addTask {
+                        while true {
+                            try await Task.sleep(nanoseconds: 250_000_000)
+                            if await clock.expired() {
+                                await handler.recordDiagnosticProvider(provider, outcome: "cleanupPending")
+                                throw V3DiagnosticAttemptTimeout()
+                            }
+                        }
+                    }
+                    defer { group.cancelAll() }
+                    guard let result = try await group.next() else { throw CancellationError() }
+                    return result
+                }
+                v3DiagnosticAttemptClock = nil
+                await handler.setDiagnosticAttemptClock(nil)
+                sequence.succeeded(attempt)
+                await handler.recordDiagnosticProvider(attempt.provider, outcome: "succeeded")
+                return (result.account, result.session)
+            } catch {
+                // Structured task-group scope has joined both children. Never
+                // start another provider while cancelled work is still running.
+                v3DiagnosticAttemptClock = nil
+                await handler.setDiagnosticAttemptClock(nil)
+                v3RemoteContextSnapshot()?.invalidate()
+                let failedOwnedContext = v3OwnedODAContextSnapshot()
+                if let owned = failedOwnedContext {
+                    await handler.recordDiagnosticProvider(attempt.provider, outcome: "cleanupPending")
+                    await owned.finish()
+                }
+                if isCancelled || Task.isCancelled || v3IsAuthCancellation(error) { throw error }
+                let challengeSeen = await clock.challengeSeen
+                let appleStarted = await clock.appleRequestStarted
+                let failure = diagnosticRetryFailure(error, appleStarted: appleStarted, provider: attempt.provider, ownedContext: failedOwnedContext)
+                if challengeSeen { sequence.needsUser(attempt) }
+                sequence.failed(attempt, reason: failure)
+                await handler.recordDiagnosticProvider(attempt.provider,
+                    outcome: failure == .unknown ? "stopped" : failure.rawValue)
+                await handler.handleSignInResult(.failure(error))
+                guard case .stopping = sequence.state else { throw error }
+                sequence.previousAttemptStopped(attempt,
+                    isolated: AuthManager.shared.v3IdentityIsStable,
+                    credentialsCommitted: identityStamp != AuthManager.shared.v3IdentityStamp,
+                    now: ProcessInfo.processInfo.systemUptime)
+                guard case .backoff = sequence.state else { throw error }
+                try await Task.sleep(nanoseconds: UInt64(2 * (attempt.index + 1)) * 1_000_000_000)
+                guard let next = sequence.continueAfterBackoff(now: ProcessInfo.processInfo.systemUptime) else {
+                    throw V3DiagnosticSequenceStopped()
+                }
+                attempt = next
+            }
+        }
+    }
+
+    private func diagnosticRetryFailure(_ error: Error, appleStarted: Bool,
+        provider: V3DiagnosticProvider, ownedContext: OwnedODAAuthenticationContext?) -> V3DiagnosticProviderSequence.Failure {
+        // A timeout after an Apple request has begun has an uncertain account
+        // outcome. It is not permission to submit credentials again.
+        if error is V3DiagnosticAttemptTimeout {
+            return appleStarted || provider != .remoteMac ? .unknown : .timedOut
+        }
+        let underlying = v3AccountUnderlyingError(error)
+        // Only SideSign's source-minted first-init evidence permits this one
+        // post-request transition. The caller has joined and drained the owned
+        // context; sequence challenge and identity/commit gates still apply.
+        if provider == .onDevice, let ownedContext,
+           let rejection = underlying as? OwnedODAInitialProviderRejection, rejection.matches(ownedContext) {
+            return .providerRejectedInit
+        }
+        guard let kind = v3ClassifyAuthError(error) else { return .unknown }
+        if kind == .anisette {
+            if let portal = underlying as? DeveloperPortalError, case .invalidAnisetteData = portal {
+                return .providerUnavailable
+            }
+            if !appleStarted {
+                if let remote = underlying as? ILoaderRemoteError,
+                   case .httpStatus(let status) = remote, (500...599).contains(status) {
+                    return .providerUnavailable
+                }
+                if let local = underlying as? AnisetteKit.AnisetteError,
+                   case .adiError = local { return .providerUnavailable }
+                if let server = underlying as? SideSign.AnisetteError,
+                   case .noServersConfigured = server { return .providerUnavailable }
+            }
+            // Invalid profile/state, malformed data and 429 are not evidence
+            // that replaying credentials with another provider is safe.
+        }
+        if kind == .network {
+            let ns = underlying as NSError
+            let preconnection = [NSURLErrorCannotFindHost, NSURLErrorCannotConnectToHost,
+                NSURLErrorDNSLookupFailed, NSURLErrorNotConnectedToInternet]
+            if !appleStarted || (ns.domain == NSURLErrorDomain && preconnection.contains(ns.code)) {
+                return .transientNetwork
+            }
+        }
+        return .unknown
+    }
+
     private func v3ValidateReauthenticationIdentity(submittedAppleID: String, returnedAppleID: String? = nil, returnedDSID: String? = nil) throws {
         guard let expectedOwner = self.v3ReauthenticateAppleID else { return }
         let credentials = AuthManager.shared.authenticationSnapshot
@@ -582,19 +814,23 @@ final class SignInOperation: BaseStandaloneOperation<StandaloneOperationContext,
     private func signIn(appleID: String, password: String,
                         recoveryCandidate: LCEmbeddedAuthenticationCandidate? = nil,
                         capturedStamp: String? = nil) async throws -> (ALTAccount, ALTAppleAPISession) {
-        guard let remote = v3RemoteContextSnapshot() else {
-            return try await performSignIn(appleID: appleID, password: password,
-                recoveryCandidate: recoveryCandidate, capturedStamp: capturedStamp)
-        }
-        return try await ILoaderRemoteAuthentication.$current.withValue(remote) {
-            try await self.performSignIn(appleID: appleID, password: password,
-                recoveryCandidate: recoveryCandidate, capturedStamp: capturedStamp)
+        let remote = v3RemoteContextSnapshot()
+        return try await V3DiagnosticProviderRoute.$current.withValue(self.v3DiagnosticProvider) {
+            try await ILoaderRemoteAuthentication.$current.withValue(remote) {
+                try await self.v3WithOwnedODA {
+                    try await self.performSignIn(appleID: appleID, password: password,
+                    recoveryCandidate: recoveryCandidate, capturedStamp: capturedStamp)
+                }
+            }
         }
     }
 
     private func performSignIn(appleID: String, password: String,
                         recoveryCandidate: LCEmbeddedAuthenticationCandidate? = nil,
                         capturedStamp: String? = nil) async throws -> (ALTAccount, ALTAppleAPISession) {
+        if v3DiagnosticIdentityStamp != nil {
+            guard !isCancelled, !Task.isCancelled else { throw CancellationError() }
+        }
         try self.v3ValidateReauthenticationIdentity(submittedAppleID: appleID)
         self.appleIDEmailAddress = appleID
         
@@ -604,6 +840,11 @@ final class SignInOperation: BaseStandaloneOperation<StandaloneOperationContext,
         let xcodeVersion = await AnisetteConfigManager.shared.resolvedXcodeVersion()
 
         try self.v3ValidateReauthenticationIdentity(submittedAppleID: appleID)
+        await v3DiagnosticAttemptClock?.willAuthenticate()
+        if v3DiagnosticIdentityStamp != nil {
+            guard !isCancelled, !Task.isCancelled else { throw CancellationError() }
+            try v3RemoteContextSnapshot()?.checkActive()
+        }
         let (account, session) = try await v3LoginStage(.appleAuthentication) {
             try await v3AuthenticationPhase(.appleAuthentication) {
                 try await AuthManager.shared.signIn(
@@ -634,13 +875,45 @@ final class SignInOperation: BaseStandaloneOperation<StandaloneOperationContext,
             }
         }
         try self.v3RemoteContextSnapshot()?.checkActive()
-        AuthManager.shared.v3BeginIdentityTransition()
+        let ownedODA = v3RemoteAnisetteLock.withLock { v3OwnedODAAttempt }
+        let ownedBlob = try ownedODA?.context.stagedBlobForCommit()
+        var ownedCredentialCommitSucceeded = false
+        var ownedReservation: String?
+        if let captured = v3DiagnosticIdentityStamp {
+            // Compare and reserve the identity transition under one lock. A
+            // sign-out/new account while this request awaited must win.
+            if ownedODA != nil {
+                guard let reserved = AuthManager.shared.v3BeginOwnedODAIdentityTransition(ifCurrent: captured) else {
+                    throw V3DiagnosticSequenceStopped()
+                }
+                ownedReservation = reserved
+            } else {
+                guard v3DiagnosticProvider != .remoteServer || !UserDefaults.standard.useOnDeviceAnisette,
+                      AuthManager.shared.v3BeginIdentityTransition(ifCurrent: captured) else {
+                    throw V3DiagnosticSequenceStopped()
+                }
+            }
+        } else {
+            AuthManager.shared.v3BeginIdentityTransition()
+        }
         defer {
-            AuthManager.shared.v3CompleteIdentityTransition()
+            if v3DiagnosticIdentityStamp != nil {
+                if let reserved = ownedReservation {
+                    let committed = AuthManager.shared.v3CompleteOwnedODAIdentityTransition(reserved)
+                    v3DiagnosticCommittedIdentityStamp = committed ?? "revoked-owned-oda-transition"
+                    if ownedCredentialCommitSucceeded, let committed {
+                        v3RemoteAnisetteLock.withLock { v3OwnedODAIdentityStamp = committed }
+                    } else { ownedODA?.context.invalidate() }
+                } else {
+                    v3DiagnosticCommittedIdentityStamp = AuthManager.shared.v3CompleteIdentityTransitionReturningStamp()
+                }
+            } else {
+                AuthManager.shared.v3CompleteIdentityTransition()
+            }
             self.v3RemoteAnisetteAttempt?.authorization?.adoptOwnedTransition(
                     appleID: account.appleID, dsid: session.dsid, token: session.authToken)
         }
-        do {
+        let commitCredentials = {
             try v3LoginStageSync(.credentialCommit) {
                 if let candidate = recoveryCandidate {
                     do {
@@ -653,10 +926,19 @@ final class SignInOperation: BaseStandaloneOperation<StandaloneOperationContext,
                             remoteProvider: self.v3RemoteContextSnapshot() != nil)
                 }
             }
-        } catch {
-            throw v3AccountOperationFailure(error, step: .credentialCommit)
         }
-        v3LoginStageSync(.sessionCommit) { AuthManager.shared.session = session }
+        do {
+            if let ownedODA {
+                guard let reserved = ownedReservation else { throw OwnedODAAuthenticationError.revoked }
+                try ownedODA.commitStagedBlob(ownedBlob, reservedStamp: reserved,
+                    isCancelled: { self.isCancelled || !self.v3OwnedODASourceUnchanged() }, commitCredentials: commitCredentials,
+                    installSession: { AuthManager.shared.session = session })
+            } else {
+                try commitCredentials()
+            }
+            ownedCredentialCommitSucceeded = true
+        } catch { throw v3AccountOperationFailure(error, step: .credentialCommit) }
+        if ownedODA == nil { v3LoginStageSync(.sessionCommit) { AuthManager.shared.session = session } }
         
         return (account, session)
     }
@@ -688,8 +970,12 @@ final class SignInOperation: BaseStandaloneOperation<StandaloneOperationContext,
     private func finalizeAuthentication(result: Result<SignInResult, Error>) async throws {
         // Final validation may read certificates through the same queued portal path.
         try await ILoaderRemoteAuthentication.$current.withValue(self.v3RemoteContextSnapshot()) {
-            try await v3LoginStage(.accountFinalize) {
-                try await self.performFinalizeAuthentication(result: result)
+            try await V3DiagnosticProviderRoute.$current.withValue(self.v3DiagnosticProvider) {
+                try await v3LoginStage(.accountFinalize) {
+                    try await self.v3WithOwnedODA {
+                    try await self.performFinalizeAuthentication(result: result)
+                }
+                }
             }
         }
     }

@@ -24,6 +24,38 @@ struct RefreshFailureBoundaryHarness {
         precondition(V3RefreshFailureBoundary.pipelineStep(.fetchProvisioningProfiles) == nil)
         precondition(V3RefreshFailureBoundary.pipelineStep(.installApp) == nil)
 
+        for reason in V3RefreshSelectionFailure.Reason.allCases {
+            let local = V3RefreshSelectionFailure(reason: reason, scope: .nonHost)
+            let facts = lcRefreshFailureFacts(local, sourceStep: "refreshApplication")
+            precondition(facts["local_precondition"] == reason.rawValue)
+            precondition(facts["refresh_target_scope"] == "nonHost")
+            let fetchFacts = lcRefreshFailureFacts(local, sourceStep: "provisioningProfileFetch")
+            if reason.rawValue.hasPrefix("preservation") {
+                precondition(fetchFacts["local_precondition"] == reason.rawValue)
+                precondition(fetchFacts["refresh_target_scope"] == "nonHost")
+            } else { precondition(fetchFacts.isEmpty) }
+            precondition(lcRefreshFailureFacts(local, sourceStep: "provisioningProfileRetrieval").isEmpty)
+            let marked = lcStructuredSigningFailure(local, stage: "command", sourceStep: "refreshApplication", facts: facts)
+            let target = InstalledApp(bundleIdentifier: "com.fixture.selection", name: "Fixture App")
+            let mapped = getMappedError(for: .refresh(target), error: marked)
+            let failure = try roundtrip(mapped)
+            precondition(failure.sourceStep == .refreshApplication)
+            precondition(failure.signingContext["local_precondition"] == reason.rawValue)
+            precondition(failure.signingContext["refresh_target_scope"] == "nonHost")
+        }
+
+        let postDispatchCases = preservationPostDispatchFixtureCases()
+        precondition(postDispatchCases.count == 2)
+        for entry in postDispatchCases {
+            let failure = try roundtrip(entry.error)
+            precondition(failure.stage == .command && failure.code == .failed)
+            precondition(failure.sourceStep == .refreshApplication && failure.sourceStep == entry.expectedStep)
+            precondition(failure.signingContext["local_precondition"] == nil)
+            precondition(failure.signingContext["preservation_conflict"] == nil)
+            precondition(!failure.technicalDetails.contains("local_precondition="))
+        }
+        print("PRESERVATION_POSTDISPATCH_REAL_BRIDGE_PASS")
+
         let privateNative = NSError(domain: secret, code: 42,
             userInfo: [NSLocalizedDescriptionKey: secret, "untrusted_payload": secret])
         for boundary in V3RefreshFailureBoundary.allCases {
@@ -97,6 +129,71 @@ struct RefreshFailureBoundaryHarness {
             precondition(failure.signingContext["refresh_failure_kind"] == kind)
             precondition(failure.technicalDetails.contains("refresh_failure_kind=\(kind)"))
         }
+        // Actual typed producer classification: bounded detail survives only at
+        // fetch/pre-dispatch refresh steps, never arbitrary installation errors.
+        let conflict = V3RefreshSelectionFailure(reason: .preservationAuthorityConflict,
+            scope: .nonHost, preservationConflict: "embeddedDERDiffer")
+        for step in ["provisioningProfileFetch", "refreshApplication"] {
+            let facts = lcRefreshFailureFacts(conflict, sourceStep: step)
+            precondition(facts["local_precondition"] == "preservationAuthorityConflict")
+            precondition(facts["refresh_target_scope"] == "nonHost")
+            precondition(facts["preservation_conflict"] == "embeddedDERDiffer")
+        }
+        precondition(lcRefreshFailureFacts(conflict, sourceStep: "provisioningProfileInstallation").isEmpty)
+        precondition(lcRefreshFailureFacts(conflict).isEmpty)
+        let activeSerial = "ACTIVE_SYNTHETIC_SERIAL"
+        let verifiedSerial = "VERIFIED_SYNTHETIC_SERIAL"
+        let verifiedFacts = lcPreservationCertificateFacts(verifiedSerial: verifiedSerial, verifiedDER: Data([1]))
+        precondition(verifiedFacts["signing_certificate_source"] == "verifiedRefreshCache")
+        precondition(verifiedFacts["signing_certificate_present"] == "true")
+        precondition(verifiedFacts["signing_certificate_serial_sha256"] == lcSigningHash(verifiedSerial))
+        precondition(verifiedFacts["signing_certificate_serial_sha256"] != lcSigningHash(activeSerial))
+        precondition(!verifiedFacts.values.contains(verifiedSerial) && !verifiedFacts.values.contains(activeSerial))
+        let missingInputs: [(String?, Data?)] = [(nil,nil),(nil,Data([1])),("",Data([1])),(verifiedSerial,nil),(verifiedSerial,Data())]
+        for (serial,der) in missingInputs {
+            precondition(lcPreservationCertificateFacts(verifiedSerial:serial,verifiedDER:der) ==
+                ["signing_certificate_present":"false","signing_certificate_source":"unavailable"])
+        }
+        // Real signing wrapper/capture regression: unknownSigningCause is a
+        // placeholder, not a reason to drop the bounded CMS signer observation.
+        let cmsKey = V3CMSSignerDiagnostic.contextKey
+        let cmsDiagnostic = "cs1|installed|passed|passed|passed|passed|failed|1110|" + String(repeating: "f", count: 64)
+        let cmsSelection = V3RefreshSelectionFailure(reason: .preservationAuthorityConflict,
+            scope: .nonHost, preservationConflict: "embeddedDERUnsupportedSigner", cmsSignerDiagnostic: cmsDiagnostic)
+        var cmsFacts = lcRefreshFailureFacts(cmsSelection, sourceStep: "provisioningProfileFetch")
+        cmsFacts.merge(verifiedFacts) { _, observed in observed }
+        cmsFacts["extension_count"] = "5"
+        precondition(cmsFacts.count == 9)
+        let cmsMarked = lcStructuredSigningFailure(cmsSelection, stage: "signing", sourceStep: "provisioningProfileFetch", facts: cmsFacts)
+        precondition(cmsMarked.userInfo["LCStructuredFailureCauseV1"] as? String == "unknownSigningCause")
+        let cmsMapped = getMappedError(for: .refresh(InstalledApp(bundleIdentifier: "com.fixture.cms", name: "Fixture")), error: cmsMarked)
+        let cmsRestored = try roundtrip(cmsMapped)
+        precondition(cmsRestored.safeCause == .unknownSigningCause && cmsRestored.signingContext == cmsFacts)
+        precondition(cmsRestored.stage == .signing && cmsRestored.sourceStep == .provisioningProfileFetch && cmsRestored.code == .failed)
+        precondition(cmsRestored.technicalDetails.contains("cms_signer_signature=passed"))
+        precondition(cmsRestored.technicalDetails.contains("cms_signer_sha256=" + String(repeating: "f", count: 64)))
+        precondition(cmsRestored.technicalDetails.contains("signing_certificate_source=verifiedRefreshCache"))
+        precondition(!cmsRestored.technicalDetails.contains("cs1|"))
+        var cmsWrongCauseWire = cmsRestored.wire; cmsWrongCauseWire["safeCause"] = "certificateUnavailable"
+        precondition(CombinedFailure.decode(cmsWrongCauseWire, expectedID: id)?.signingContext[cmsKey] == nil)
+        print("CMS_SIGNER_REAL_SIGNING_BRIDGE_PASS")
+        for kind in CombinedFailure.appleProfileOriginKinds.sorted() {
+            let origin = V3RefreshSelectionFailure(reason: .preservationEvidenceUnavailable,
+                scope: .nonHost, appleProfileOrigin: kind)
+            var originFacts = lcRefreshFailureFacts(origin, sourceStep: "provisioningProfileFetch")
+            originFacts.merge(verifiedFacts) { _, observed in observed }
+            originFacts["extension_count"] = "5"
+            precondition(originFacts.count == 8 && originFacts["apple_profile_origin"] == kind)
+            let marked = lcStructuredSigningFailure(origin, stage: "signing", sourceStep: "provisioningProfileFetch", facts: originFacts)
+            precondition(marked.userInfo["LCStructuredFailureCauseV1"] as? String == "unknownSigningCause")
+            let mapped = getMappedError(for: .refresh(InstalledApp(bundleIdentifier: "com.fixture.origin", name: "Fixture")), error: marked)
+            let restored = try roundtrip(mapped)
+            precondition(restored.safeCause == .unknownSigningCause && restored.signingContext == originFacts)
+            precondition(restored.code == .failed && restored.technicalDetails.contains("apple_profile_origin=" + kind))
+            precondition(!restored.technicalDetails.contains("cms_signer_signature="))
+        }
+        print("APPLE_PROFILE_ORIGIN_REAL_SIGNING_BRIDGE_PASS")
+
         precondition(lcRefreshFailureFacts(privateNative).isEmpty)
         var injected = known.wire
         injected["signingContext"] = ["refresh_failure_kind": secret]
