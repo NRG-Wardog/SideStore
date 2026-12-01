@@ -153,7 +153,9 @@
    check("target-extension-profile-without-installed-record",Injection.shared.count==2 && c.refreshVerification?.renewal == .extended)
   }
   do {
-   let c=setup(true); Injection.shared.failAt=2; var recorded:V3RefreshVerification?;c.recordRefreshVerification={recorded=$0}
+   let c=setup(true);let targetExtension=ALTApplication();targetExtension.bundleIdentifier="app.ext"
+   c.targetAppBundle?.appExtensions=[targetExtension]
+   Injection.shared.failAt=2; var recorded:V3RefreshVerification?;c.recordRefreshVerification={recorded=$0}
    do { _=try await RefreshAppOperation(context:c).execute(parentProgress:nil); fatalError("expectedfailure") } catch {}
    check("partial-ack-preserved", Injection.shared.count==2 && recorded?.mutationDispatched == true && recorded?.installAcknowledged == false)
   }
@@ -213,7 +215,9 @@
    check("duplicate-uuid-different-bytes-before-mutation",Injection.shared.count==0)
   }
   for changedIdentity in [false,true] {
-   let c=setup(true);var common=fresh;common.bundleIdentifier="*"
+   let c=setup(true);let targetExtension=ALTApplication();targetExtension.bundleIdentifier="app.ext"
+   c.targetAppBundle?.appExtensions=[targetExtension]
+   var common=fresh;common.bundleIdentifier="*"
    var extensionProfile=common
    if changedIdentity { extensionProfile.bundleIdentifier="app.*" }
    c.provisioningProfiles=["app":common,"app.ext":extensionProfile]
