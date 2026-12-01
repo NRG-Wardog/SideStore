@@ -130,7 +130,9 @@
     ("team",.extensionTeamMismatch,{(p:inout ALTProvisioningProfile) in p.teamIdentifier="OTHER"})
   ]
   for (name,expected,change) in extensionSelectionCases {
-   let c=setup(true);var modified=freshExt;change(&modified);c.provisioningProfiles?["app.ext"]=modified
+   let c=setup(true);let targetExtension=ALTApplication();targetExtension.bundleIdentifier="app.ext"
+   c.targetAppBundle?.appExtensions=[targetExtension];c.dbBackgroundContext.app.appExtensions=[]
+   var modified=freshExt;change(&modified);c.provisioningProfiles?["app.ext"]=modified
    var observed:V3RefreshSelectionFailure?
    do {_=try await RefreshAppOperation(context:c).execute(parentProgress:nil)}catch let failure as V3RefreshSelectionFailure {observed=failure}catch{}
    check("selection-diagnostic-extension-"+name, observed?.reason==expected && Injection.shared.count==0)
@@ -140,6 +142,12 @@
    _=try await RefreshAppOperation(context:c).execute(parentProgress:nil)
    check("actual-main-extension-selection", c.dbBackgroundContext.app.expirationDate==fresh.expirationDate && c.dbBackgroundContext.app.appExtensions[0].expirationDate==freshExt.expirationDate)
    check("actual-once-per-profile",Injection.shared.count==2 && recorded?.renewal == .extended)
+  }
+  do {
+   let c=setup(true);let targetExtension=ALTApplication();targetExtension.bundleIdentifier="app.ext"
+   c.targetAppBundle?.appExtensions=[targetExtension];c.dbBackgroundContext.app.appExtensions=[]
+   _=try await RefreshAppOperation(context:c).execute(parentProgress:nil)
+   check("target-extension-profile-without-installed-record",Injection.shared.count==2 && c.refreshVerification?.renewal == .extended)
   }
   do {
    let c=setup(true); Injection.shared.failAt=2; var recorded:V3RefreshVerification?;c.recordRefreshVerification={recorded=$0}

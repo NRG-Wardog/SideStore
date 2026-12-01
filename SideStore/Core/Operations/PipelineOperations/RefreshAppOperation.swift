@@ -411,6 +411,32 @@ final class RefreshAppOperation: BasePipelineOperation<InstallAppOperationContex
                 throw selectionFailure(.missingExtensionProfile)
             }
         }
+        if !context.useMainProfile, let targetAppBundle = context.targetAppBundle {
+            var targetExtensionKeys = Set<String>()
+            for targetExtension in targetAppBundle.appExtensions {
+                let parentID = targetAppBundle.bundleIdentifier
+                guard targetExtension.bundleIdentifier.hasPrefix(parentID + ".") else {
+                    throw selectionFailure(.extensionOutsideParent)
+                }
+                let key = context.targetBundleIdentifier +
+                    targetExtension.bundleIdentifier.dropFirst(parentID.count)
+                guard targetExtensionKeys.insert(key).inserted else {
+                    throw selectionFailure(.unexpectedProfileKeys)
+                }
+                guard let profile = profiles[key] else {
+                    throw selectionFailure(.missingExtensionProfile)
+                }
+                if allowedKeys.insert(key).inserted {
+                    if let reason = authorizationFailure(profile, signedID: key, extensionProfile: true) {
+                        throw selectionFailure(reason)
+                    }
+                    guard profile.teamIdentifier == main.teamIdentifier else {
+                        throw selectionFailure(.extensionTeamMismatch)
+                    }
+                    selected.append(profile)
+                }
+            }
+        }
         // Keep each inference step small for the supported Swift compiler. The
         // UUID groups must still contain identical data, identity and team.
         let profileGroups = Dictionary(grouping: Array(profiles.values), by: { $0.uuid })
