@@ -386,11 +386,37 @@ final class RefreshAppOperation: BasePipelineOperation<InstallAppOperationContex
         }
         var selected = [main]
         var allowedKeys: Set<String> = [context.targetBundleIdentifier]
+        guard let targetAppBundle = context.targetAppBundle else {
+            throw selectionFailure(.missingTargetAppBundle)
+        }
+        var targetExtensionKeys = Set<String>()
+        var targetExtensions: [(key: String, app: ALTApplication)] = []
+        for targetExtension in targetAppBundle.appExtensions {
+            let parentID = targetAppBundle.bundleIdentifier
+            guard targetExtension.bundleIdentifier.hasPrefix(parentID + ".") else {
+                throw selectionFailure(.extensionOutsideParent)
+            }
+            let key = context.targetBundleIdentifier +
+                targetExtension.bundleIdentifier.dropFirst(parentID.count)
+            guard targetExtensionKeys.insert(key).inserted else {
+                throw selectionFailure(.unexpectedProfileKeys)
+            }
+            targetExtensions.append((key, targetExtension))
+        }
+        var installedExtensions: [String: InstalledExtension] = [:]
         for ext in app.appExtensions {
             let key = try extensionProfileKey(ext, main: app)
+            guard targetExtensionKeys.contains(key), ext.resignedBundleIdentifier == key,
+                  installedExtensions.updateValue(ext, forKey: key) == nil else {
+                throw selectionFailure(.unexpectedProfileKeys)
+            }
+        }
+        for (key, _) in targetExtensions {
             if let profile = profiles[key] {
-                allowedKeys.insert(key)
-                if let reason = authorizationFailure(profile, signedID: ext.resignedBundleIdentifier, extensionProfile: true) {
+                guard allowedKeys.insert(key).inserted else {
+                    throw selectionFailure(.unexpectedProfileKeys)
+                }
+                if let reason = authorizationFailure(profile, signedID: key, extensionProfile: true) {
                     throw selectionFailure(reason)
                 }
                 guard profile.teamIdentifier == main.teamIdentifier else {
@@ -398,43 +424,18 @@ final class RefreshAppOperation: BasePipelineOperation<InstallAppOperationContex
                 }
                 selected.append(profile)
             } else if context.useMainProfile {
-                // Preserve explicit existing main-profile reuse; do not infer it
-                // from a missing extension profile or an arbitrary dictionary value.
-                guard authorizes(main, signedID: ext.resignedBundleIdentifier) ||
-                    installedHostAuthorizesLegacyReuse(ext, main: app, profile: main, certificate: certificate) ||
-                    (context.validatedReuseMain && context.previouslyReusedExtensionIdentifiers.contains(ext.resignedBundleIdentifier) &&
-                     ext.resignedBundleIdentifier.hasPrefix(app.resignedBundleIdentifier + ".")) else {
+                // Reuse is admitted only by the target identity or exact installed proof.
+                let installedProof = installedExtensions[key].map {
+                    installedHostAuthorizesLegacyReuse($0, main: app, profile: main, certificate: certificate)
+                } ?? false
+                guard authorizes(main, signedID: key) || installedProof ||
+                    (context.validatedReuseMain && context.previouslyReusedExtensionIdentifiers.contains(key) &&
+                     key.hasPrefix(app.resignedBundleIdentifier + ".")) else {
                     throw selectionFailure(app.bundleIdentifier == StoreApp.altstoreAppID ? .legacyHostProofUnavailable : .legacyProofUnavailable)
                 }
                 selected.append(main)
             } else {
                 throw selectionFailure(.missingExtensionProfile)
-            }
-        }
-        if !context.useMainProfile, let targetAppBundle = context.targetAppBundle {
-            var targetExtensionKeys = Set<String>()
-            for targetExtension in targetAppBundle.appExtensions {
-                let parentID = targetAppBundle.bundleIdentifier
-                guard targetExtension.bundleIdentifier.hasPrefix(parentID + ".") else {
-                    throw selectionFailure(.extensionOutsideParent)
-                }
-                let key = context.targetBundleIdentifier +
-                    targetExtension.bundleIdentifier.dropFirst(parentID.count)
-                guard targetExtensionKeys.insert(key).inserted else {
-                    throw selectionFailure(.unexpectedProfileKeys)
-                }
-                guard let profile = profiles[key] else {
-                    throw selectionFailure(.missingExtensionProfile)
-                }
-                if allowedKeys.insert(key).inserted {
-                    if let reason = authorizationFailure(profile, signedID: key, extensionProfile: true) {
-                        throw selectionFailure(reason)
-                    }
-                    guard profile.teamIdentifier == main.teamIdentifier else {
-                        throw selectionFailure(.extensionTeamMismatch)
-                    }
-                    selected.append(profile)
-                }
             }
         }
         // Keep each inference step small for the supported Swift compiler. The

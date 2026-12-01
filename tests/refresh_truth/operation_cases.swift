@@ -43,6 +43,8 @@
    c.dbBackgroundContext.app.bundleIdentifier=StoreApp.altstoreAppID;c.bundleIdentifier=StoreApp.altstoreAppID
    let ext=InstalledExtension();ext.bundleIdentifier=StoreApp.altstoreAppID+".ext"
    c.dbBackgroundContext.app.appExtensions=[ext]
+   let targetExtension=ALTApplication();targetExtension.bundleIdentifier="app.ext"
+   c.targetAppBundle?.appExtensions=[targetExtension]
    let prefix=variant == "distinct-prefix" ? "APP-PREFIX" : "T"
    let appID=ALTEntitlement.applicationIdentifier, teamID=ALTEntitlement(rawValue:"com.apple.developer.team-identifier")
    var expected=fresh;expected.entitlements=[appID:variant == "wildcard-prefix" ? prefix+".*" : prefix+".app"]
@@ -111,9 +113,9 @@
    ("main-identity",.mainProfileIdentityMismatch,{ $0.provisioningProfiles?["app"]?.bundleIdentifier="other" }),
    ("main-expiry",.mainProfileExpired,{ $0.provisioningProfiles?["app"]?.expirationDate=now.addingTimeInterval(-1) }),
    ("main-certificate",.mainProfileCertificateMismatch,{ $0.provisioningProfiles?["app"]?.certificates=[] }),
-   ("extension-parent",.extensionOutsideParent,{ $0.dbBackgroundContext.app.appExtensions=[InstalledExtension()];$0.dbBackgroundContext.app.appExtensions[0].bundleIdentifier="other.ext" }),
-   ("legacy-nonhost",.legacyProofUnavailable,{ $0.useMainProfile=true;$0.dbBackgroundContext.app.appExtensions=[InstalledExtension()] }),
-   ("extension-missing",.missingExtensionProfile,{ $0.dbBackgroundContext.app.appExtensions=[InstalledExtension()] }),
+   ("extension-parent",.extensionOutsideParent,{ let ext=ALTApplication();ext.bundleIdentifier="other.ext";$0.targetAppBundle?.appExtensions=[ext] }),
+   ("legacy-nonhost",.legacyProofUnavailable,{ let ext=ALTApplication();ext.bundleIdentifier="app.ext";$0.targetAppBundle?.appExtensions=[ext];$0.useMainProfile=true;$0.dbBackgroundContext.app.appExtensions=[InstalledExtension()] }),
+   ("extension-missing",.missingExtensionProfile,{ let ext=ALTApplication();ext.bundleIdentifier="app.ext";$0.targetAppBundle?.appExtensions=[ext];$0.dbBackgroundContext.app.appExtensions=[InstalledExtension()] }),
    ("keys",.unexpectedProfileKeys,{ $0.provisioningProfiles?["extra"]=fresh })
   ]
   for (name,expected,change) in selectionCases {
@@ -138,7 +140,8 @@
    check("selection-diagnostic-extension-"+name, observed?.reason==expected && Injection.shared.count==0)
   }
   do {
-   let c=setup(true); var recorded:V3RefreshVerification?; c.recordRefreshVerification={recorded=$0}
+   let c=setup(true);let targetExtension=ALTApplication();targetExtension.bundleIdentifier="app.ext"
+   c.targetAppBundle?.appExtensions=[targetExtension];var recorded:V3RefreshVerification?; c.recordRefreshVerification={recorded=$0}
    _=try await RefreshAppOperation(context:c).execute(parentProgress:nil)
    check("actual-main-extension-selection", c.dbBackgroundContext.app.expirationDate==fresh.expirationDate && c.dbBackgroundContext.app.appExtensions[0].expirationDate==freshExt.expirationDate)
    check("actual-once-per-profile",Injection.shared.count==2 && recorded?.renewal == .extended)
@@ -176,6 +179,33 @@
    let c=setup();c.provisioningProfiles?["unexpected"]=fresh
    do {_=try await RefreshAppOperation(context:c).execute(parentProgress:nil);fatalError("expectedfailure")}catch{}
    check("extra-dictionary-key-rejected-before-mutation",Injection.shared.count==0)
+  }
+  do {
+   let c=setup(true)
+   c.targetAppBundle?.appExtensions=[]
+   do {_=try await RefreshAppOperation(context:c).execute(parentProgress:nil);fatalError("expectedfailure")}
+   catch let failure as V3RefreshSelectionFailure {
+    check("stale-installed-extension-rejected-before-mutation",failure.reason == .unexpectedProfileKeys && Injection.shared.count==0)
+   }
+  }
+  do {
+   let c=setup(true);let targetExtension=ALTApplication();targetExtension.bundleIdentifier="app.ext"
+   c.targetAppBundle?.appExtensions=[targetExtension]
+   c.dbBackgroundContext.app.appExtensions.append(InstalledExtension())
+   do {_=try await RefreshAppOperation(context:c).execute(parentProgress:nil);fatalError("expectedfailure")}
+   catch let failure as V3RefreshSelectionFailure {
+    check("duplicate-installed-extension-rejected-before-mutation",failure.reason == .unexpectedProfileKeys && Injection.shared.count==0)
+   }
+  }
+  do {
+   let c=setup(true);let targetExtension=ALTApplication();targetExtension.bundleIdentifier="app.ext"
+   c.targetAppBundle?.appExtensions=[targetExtension]
+   c.dbBackgroundContext.app.appExtensions[0].resignedBundleIdentifier="app.other"
+   var inconsistent=freshExt;inconsistent.bundleIdentifier="app.other";c.provisioningProfiles?["app.ext"]=inconsistent
+   do {_=try await RefreshAppOperation(context:c).execute(parentProgress:nil);fatalError("expectedfailure")}
+   catch let failure as V3RefreshSelectionFailure {
+    check("stale-extension-identity-rejected-before-mutation",failure.reason == .unexpectedProfileKeys && Injection.shared.count==0)
+   }
   }
   do {
    let c=setup(true);var changed=freshExt;changed.uuid=fresh.uuid;c.provisioningProfiles?["app.ext"]=changed

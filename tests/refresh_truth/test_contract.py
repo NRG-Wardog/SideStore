@@ -132,6 +132,6 @@ class Contract(unittest.TestCase):
    report=json.loads(result.stdout)
    self.assertEqual(report['schema'],'refresh-truth-operation-v1');self.assertEqual(report['status'],'PASS')
    self.assertEqual(report['failed_cases'],[])
-   self.assertEqual(len(report['cases']),63);self.assertEqual(len(set(report['cases'])),63)
+   self.assertEqual(len(report['cases']),66);self.assertEqual(len(set(report['cases'])),66)
    print(json.dumps(report,sort_keys=True))
 if __name__=='__main__': unittest.main()
