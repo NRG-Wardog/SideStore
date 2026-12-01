@@ -1,0 +1,50 @@
+name: Profile selection native tests
+
+on:
+  pull_request:
+    paths:
+      - 'AltStore/AppDelegate.swift'
+      - 'SideStore/Core/Certificates/**'
+      - 'SideStore/Core/DeviceApi/**'
+      - 'SideStore/Core/Operations/**'
+      - 'tests/refresh_truth/**'
+      - '.github/workflows/profile-selection-native.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: profile-selection-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  native:
+    name: Execute production profile-selection Swift harnesses
+    runs-on: macos-26
+    timeout-minutes: 30
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.4.1.app/Contents/Developer
+      V3_REQUIRE_SWIFT: '1'
+      V3_HOST_SOURCE_ROOT: ${{ github.workspace }}/LiveContainer
+
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          submodules: false
+
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: NRG-Wardog/LiveContainer
+          ref: 31677e6d378d18d9091f0e4f97c14d18c13138fb
+          path: LiveContainer
+          persist-credentials: false
+          submodules: false
+
+      - name: Require native Swift toolchain
+        run: |
+          command -v swiftc
+          swiftc --version
+
+      - name: Execute profile-selection and operation-runtime cases
+        run: python3 -B -m unittest discover -s tests/refresh_truth -v

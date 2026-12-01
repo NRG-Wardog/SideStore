@@ -29,6 +29,9 @@ INPUTS = {
 }
 
 
+def sha(path): return hashlib.sha256(path.read_bytes().replace(b'\r\n', b'\n')).hexdigest()
+
+
 def declaration(text, anchor):
     start = text.index(anchor)
     end = text.index('{', start) + 1
@@ -168,7 +171,7 @@ def generate_source(root, include_operation_classifier=True, include_baseline=Tr
         receipt = json.loads((HERE / 'baseline-receipt.json').read_text())
         baseline = {}
         for name in ['OriginalRefreshTransportPolicy.swift', 'OriginalReadinessUnavailable.swift', 'OriginalTransportSnapshot.swift']:
-            raw = (HERE / name).read_bytes()
+            raw = (HERE / name).read_bytes().replace(b'\r\n', b'\n')
             if hashlib.sha256(raw).hexdigest() != receipt['extracts'][name]['sha256']:
                 raise ValueError('Frozen baseline extraction changed: ' + name)
             baseline[name] = raw.decode()
@@ -195,7 +198,7 @@ def main():
         swift += (HERE / 'policy_cases.swift').read_text()
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(swift)
-    receipt = {name: {'path': str(path), 'sha256': hashlib.sha256(path.read_bytes()).hexdigest()}
+    receipt = {name: {'path': str(path), 'sha256': sha(path)}
                for name, path in paths.items()}
     args.output.with_suffix('.inputs.json').write_text(json.dumps(receipt, indent=2) + '\n')
     print('VPN_TRANSPORT_FIXTURE_GENERATED ' + str(args.output))
