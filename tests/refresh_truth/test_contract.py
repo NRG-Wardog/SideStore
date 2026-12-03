@@ -4,6 +4,12 @@ def source(name): return (ROOT/name).read_text()
 class Contract(unittest.TestCase):
  def test_actual_profile_selection(self):
   s=source('SideStore/Core/Operations/PipelineOperations/RefreshAppOperation.swift')
+  root='SideStore/Core/Operations/PipelineOperations/'
+  fetch=source(root+'FetchProvisioningProfilesOperation.swift')
+  resign=source(root+'ResignAppOperation.swift')
+  self.assertEqual(fetch.count('V3ExtensionIdentifier.rebase('),3)
+  self.assertEqual(resign.count('V3ExtensionIdentifier.rebase('),1)
+  self.assertNotIn('.replacingOccurrences(of: targetAppBundle.bundleIdentifier',fetch+resign)
   self.assertNotIn('profiles.values.first!',s)
   self.assertIn('profiles[self.context.targetBundleIdentifier]',s)
   self.assertIn('context.previouslyReusedExtensionIdentifiers.contains',s)
@@ -70,7 +76,9 @@ class Contract(unittest.TestCase):
    self.skipTest('swiftc unavailable; native qualification required')
   production=source('SideStore/Core/Operations/PipelineOperations/RefreshAppOperation.swift')
   helper=production[production.index('struct V3RefreshVerification:'):production.index('// V3_PRESERVATION_PROFILE_AUTHORIZATION_V1')]
-  fixture=source('tests/refresh_truth/runtime.swift')+'\n'+helper+'\n'+source('tests/refresh_truth/cases.swift')
+  fetch=source('SideStore/Core/Operations/PipelineOperations/FetchProvisioningProfilesOperation.swift')
+  mapping=fetch[fetch.index('enum V3ExtensionIdentifier {'):fetch.index('class FetchProvisioningProfilesOperation:')]
+  fixture=source('tests/refresh_truth/runtime.swift')+'\n'+mapping+'\n'+helper+'\n'+source('tests/refresh_truth/cases.swift')
   with tempfile.TemporaryDirectory(prefix='refresh-truth-') as temporary:
    root=pathlib.Path(temporary).resolve(); src=root/'Fixture.swift'; exe=root/'fixture'
    src.write_text(fixture)

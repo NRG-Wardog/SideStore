@@ -1,5 +1,6 @@
 @main struct Cases {
     static func main() {
+        verifyExtensionIdentifierMapping()
         let now = Date(timeIntervalSince1970: 1000)
         let key = Data([7, 8])
         func p(_ id: Int, _ expiry: Double, bundle: String = "app", cert: Data = Data([7, 8]), team: String = "T") -> ALTProvisioningProfile {
@@ -38,4 +39,22 @@
         let report:[String:Any] = ["schema":"refresh-truth-runtime-v1","status":"PASS","cases":passed]
         print(String(data:try! JSONSerialization.data(withJSONObject:report,options:[.sortedKeys]),encoding:.utf8)!)
     }
+}
+
+private func verifyExtensionIdentifierMapping() {
+    let parent = "dev.example.app"
+    let logical = "dev.example.app.custom"
+    let signed = "dev.example.app.custom.TEAM"
+    let extensionID = parent + ".widget." + parent
+    let suffix = ".widget." + parent
+
+    precondition(V3ExtensionIdentifier.rebase(extensionID, from: parent, to: logical) == logical + suffix)
+    precondition(V3ExtensionIdentifier.rebase(extensionID, from: parent, to: signed) == signed + suffix)
+    precondition(V3ExtensionIdentifier.rebase(extensionID, from: parent, to: parent) == extensionID)
+    precondition(V3ExtensionIdentifier.rebase(parent + ".widget", from: parent, to: signed) == signed + ".widget")
+    precondition(V3ExtensionIdentifier.rebase(parent + "other.widget", from: parent, to: signed) == nil)
+    precondition(V3ExtensionIdentifier.rebase("other." + extensionID, from: parent, to: signed) == nil)
+    precondition(V3ExtensionIdentifier.rebase(parent, from: parent, to: signed) == nil)
+    precondition(V3ExtensionIdentifier.rebase(parent + ".", from: parent, to: signed) == nil)
+    precondition(V3ExtensionIdentifier.rebase(extensionID, from: parent, to: "") == nil)
 }

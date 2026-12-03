@@ -125,7 +125,11 @@ final class ResignAppOperation: BasePipelineOperation<InstallAppOperationContext
             if context.legacyReplacementBinding != nil {
                 updatedAppExBundleId = try context.legacyReplacementProfileKey(originalID: appExtension.bundleIdentifier)
             } else {
-                updatedAppExBundleId = appExtension.bundleIdentifier.replacingOccurrences(of: targetAppBundle.bundleIdentifier, with: bundleIdentifier)
+                guard let key = V3ExtensionIdentifier.rebase(appExtension.bundleIdentifier,
+                    from: targetAppBundle.bundleIdentifier, to: bundleIdentifier) else {
+                    throw OperationError.invalidApp(reason: "Extension bundle ID does not start with its parent bundle ID.")
+                }
+                updatedAppExBundleId = key
             }
             try self.prepare(appExtension, bundleID: updatedAppExBundleId, profiles: profiles, appexBundleIds: appexBundleIds)
         }

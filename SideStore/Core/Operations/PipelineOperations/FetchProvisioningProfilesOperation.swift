@@ -10,6 +10,17 @@ import Foundation
 import SideSign
 import CoreData
 
+// Rebase only the leading parent component; the rest is the extension's
+// identity, even if it contains another copy of the original parent.
+enum V3ExtensionIdentifier {
+    static func rebase(_ identifier: String, from parent: String, to target: String) -> String? {
+        let prefix = parent + "."
+        guard !parent.isEmpty, !target.isEmpty, identifier.hasPrefix(prefix),
+              identifier.count > prefix.count else { return nil }
+        return target + identifier.dropFirst(parent.count)
+    }
+}
+
 class FetchProvisioningProfilesOperation: BasePipelineOperation<InstallAppOperationContext, [String: ALTProvisioningProfile]>, @unchecked Sendable {
     
     override func execute(parentProgress: Progress?) async throws -> [String: ALTProvisioningProfile] {
@@ -66,7 +77,11 @@ class FetchProvisioningProfilesOperation: BasePipelineOperation<InstallAppOperat
                     if self.context.legacyReplacementBinding != nil {
                         updatedExtensionBundleId = try self.context.legacyReplacementProfileKey(originalID: appExtension.bundleIdentifier)
                     } else {
-                        updatedExtensionBundleId = appExtension.bundleIdentifier.replacingOccurrences(of: targetAppBundle.bundleIdentifier, with: effectiveBundleId)
+                        guard let key = V3ExtensionIdentifier.rebase(appExtension.bundleIdentifier,
+                            from: targetAppBundle.bundleIdentifier, to: effectiveBundleId) else {
+                            throw OperationError.invalidApp(reason: "Extension bundle ID does not start with its parent bundle ID.")
+                        }
+                        updatedExtensionBundleId = key
                     }
                     profiles[updatedExtensionBundleId] = overrideProfile
                 }
@@ -135,7 +150,11 @@ class FetchProvisioningProfilesOperation: BasePipelineOperation<InstallAppOperat
                     if self.context.legacyReplacementBinding != nil {
                         updatedExtensionBundleId = try self.context.legacyReplacementProfileKey(originalID: appExtension.bundleIdentifier)
                     } else {
-                        updatedExtensionBundleId = appExtension.bundleIdentifier.replacingOccurrences(of: targetAppBundle.bundleIdentifier, with: effectiveBundleId)
+                        guard let key = V3ExtensionIdentifier.rebase(appExtension.bundleIdentifier,
+                            from: targetAppBundle.bundleIdentifier, to: effectiveBundleId) else {
+                            throw OperationError.invalidApp(reason: "Extension bundle ID does not start with its parent bundle ID.")
+                        }
+                        updatedExtensionBundleId = key
                     }
                     self.verboseLog("[FetchProvisioningProfiles] Extension profile prepared.")
                     return (updatedExtensionBundleId, extProfile)
@@ -384,11 +403,11 @@ class FetchProvisioningProfilesOperation: BasePipelineOperation<InstallAppOperat
             }
             bundleID = exactID
         } else if let parentAppBundle {
-            guard targetAppBundle.bundleIdentifier.hasPrefix(parentAppBundle.bundleIdentifier + ".") else {
+            guard let extensionID = V3ExtensionIdentifier.rebase(targetAppBundle.bundleIdentifier,
+                from: parentAppBundle.bundleIdentifier, to: parentID) else {
                 throw OperationError.invalidApp(reason: "Extension bundle ID does not start with its parent bundle ID.")
             }
-            let suffix = String(targetAppBundle.bundleIdentifier.dropFirst(parentAppBundle.bundleIdentifier.count))
-            bundleID = parentID + suffix
+            bundleID = extensionID
         } else {
             bundleID = parentID
         }
