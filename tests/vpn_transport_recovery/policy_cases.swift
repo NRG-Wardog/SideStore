@@ -102,9 +102,9 @@
         var scans = 0
         let missing = RefreshTransportPolicy.select(modernOS: true, mode: .localVPN,
             pairing: .lockdown, utun: false, ipsec: false, coreDeviceSupported: true)
-        let network = FixtureWiFiNetwork(mode: .localVPN,
+        let network = FixtureWiFiNetwork(mode: .localVPN, overridePeer: "192.0.2.1", scan: { scans += 1; return true },
             localVPNWiFiSnapshot: .init(generation: 1, observed: true, status: "satisfied", usesWiFi: true),
-            isWifiSatisfied: true, overridePeer: "192.0.2.1", scan: { scans += 1; return true })
+            isWifiSatisfied: true)
         let harness = FixtureWiFiReadiness(network: network, mode: .localVPN)
         let configured = await network.connectionManager.configurationIdentity()
         _ = await harness.observe(decision: missing)
