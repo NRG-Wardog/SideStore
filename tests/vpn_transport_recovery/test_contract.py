@@ -10,7 +10,7 @@ import tempfile
 import unittest
 import sys
 sys.dont_write_bytecode = True
-from generate_fixture import generate_source, declaration, producer_branch, transport_snapshot, wifi_readiness_branch, INPUTS, HERE
+from generate_fixture import generate_source, declaration, producer_branch, cold_probe_branch, transport_snapshot, wifi_readiness_branch, INPUTS, HERE
 
 ROOT = Path(os.environ.get('VPN_TRANSPORT_SOURCE_ROOT', str(HERE.parents[2]))).resolve()
 
@@ -49,8 +49,16 @@ class VPNTransportContract(unittest.TestCase):
         self.assertEqual(branch.count('.noVPN('), 1)
         self.assertIn('if decision.unavailableCause == .missingRequiredVPNInterface', branch)
         self.assertIn('.invalidVPN(decision.reason)', branch)
+        cold = cold_probe_branch(producer)
+        self.assertEqual(branch.count(cold), 1)
+        classification = branch.replace(cold, '', 1)
         for token in ['getConnectionMode', 'NetworkIfaceScanner', 'network.', 'localizedDescription']:
-            self.assertNotIn(token, branch)
+            self.assertNotIn(token, classification)
+        self.assertEqual(cold.count('await network.refreshEndpointValidated()'), 1)
+        self.assertEqual(cold.count('await network.connectionManager.configurationIdentity() == configuration'), 2)
+        self.assertIn('deviceProvider.hasActiveOwnedBatch, !Task.isCancelled', cold)
+        self.assertIn('!configuration.overridePeer.trimmingCharacters', cold)
+        self.assertIn('if let failure = await localObservationFailure()', cold)
         policy = (ROOT / INPUTS['policy']).read_text()
         for cause in ['pairingUnavailable', 'connectionModeNotConfigured', 'missingRequiredVPNInterface', 'unsupportedBackend']:
             self.assertIn(cause, policy)

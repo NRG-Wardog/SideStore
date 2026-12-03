@@ -152,6 +152,37 @@
    _=try await RefreshAppOperation(context:c).execute(parentProgress:nil)
    check("target-extension-profile-without-installed-record",Injection.shared.count==2 && c.refreshVerification?.renewal == .extended)
   }
+  // The logical profile dictionary key stays app.ext even when the
+  // installed bundle was signed with a team-suffixed parent (app.T.ext).
+  for variant in ["installed", "missing-record", "wrong-profile-identity"] {
+   let c=setup(true)
+   c.dbBackgroundContext.app.resignedBundleIdentifier="app.T"
+   c.dbBackgroundContext.app.appExtensions[0].resignedBundleIdentifier="app.T.ext"
+   let targetExtension=ALTApplication();targetExtension.bundleIdentifier="app.ext"
+   c.targetAppBundle?.appExtensions=[targetExtension]
+   if variant == "missing-record" { c.dbBackgroundContext.app.appExtensions=[] }
+   let signedOld=profile(51,1000,"app.T"), signedFresh=profile(52,2000,"app.T")
+   let signedOldExt=profile(53,1000,"app.T.ext")
+   let signedFreshExt=profile(54,2000,variant == "wrong-profile-identity" ? "app.ext" : "app.T.ext")
+   for p in [signedOld,signedFresh,signedOldExt,signedFreshExt] { fixtureProfiles[p.data]=p }
+   c.provisioningProfiles=["app":signedFresh,"app.ext":signedFreshExt]
+   var reads=0
+   c.readInstalledProvisioningProfiles={
+    reads += 1
+    return reads==1 ? [signedOld.data,signedOldExt.data] : [signedFresh.data,signedFreshExt.data]
+   }
+   if variant == "wrong-profile-identity" {
+    do {
+     _=try await RefreshAppOperation(context:c).execute(parentProgress:nil)
+     fatalError("expected signed identity mismatch")
+    } catch let failure as V3RefreshSelectionFailure {
+     check("team-suffix-"+variant,failure.reason == .extensionProfileIdentityMismatch && Injection.shared.count==0)
+    }
+   } else {
+    _=try await RefreshAppOperation(context:c).execute(parentProgress:nil)
+    check("team-suffix-"+variant,Injection.shared.count==2 && c.refreshVerification?.renewal == .extended)
+   }
+  }
   do {
    let c=setup(true);let targetExtension=ALTApplication();targetExtension.bundleIdentifier="app.ext"
    c.targetAppBundle?.appExtensions=[targetExtension]

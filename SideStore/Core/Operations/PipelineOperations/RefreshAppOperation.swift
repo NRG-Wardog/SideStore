@@ -389,34 +389,41 @@ final class RefreshAppOperation: BasePipelineOperation<InstallAppOperationContex
         guard let targetAppBundle = context.targetAppBundle else {
             throw selectionFailure(.missingTargetAppBundle)
         }
-        var targetExtensionKeys = Set<String>()
-        var targetExtensions: [(key: String, app: ALTApplication)] = []
+        // FetchProvisioningProfiles indexes the dictionary with the logical
+        // target ID. The installed signing identity can include a team suffix
+        // on its parent; the dictionary key is not proof of that identity.
+        var targetSignedIDs: [String: String] = [:]
+        var targetExtensionKeys: [String] = []
         for targetExtension in targetAppBundle.appExtensions {
             let parentID = targetAppBundle.bundleIdentifier
             guard targetExtension.bundleIdentifier.hasPrefix(parentID + ".") else {
                 throw selectionFailure(.extensionOutsideParent)
             }
-            let key = context.targetBundleIdentifier +
-                targetExtension.bundleIdentifier.dropFirst(parentID.count)
-            guard targetExtensionKeys.insert(key).inserted else {
+            let suffix = targetExtension.bundleIdentifier.dropFirst(parentID.count)
+            let key = context.targetBundleIdentifier + suffix
+            let signedID = app.resignedBundleIdentifier + suffix
+            guard targetSignedIDs.updateValue(signedID, forKey: key) == nil else {
                 throw selectionFailure(.unexpectedProfileKeys)
             }
-            targetExtensions.append((key, targetExtension))
+            targetExtensionKeys.append(key)
         }
         var installedExtensions: [String: InstalledExtension] = [:]
         for ext in app.appExtensions {
             let key = try extensionProfileKey(ext, main: app)
-            guard targetExtensionKeys.contains(key), ext.resignedBundleIdentifier == key,
+            guard let signedID = targetSignedIDs[key], ext.resignedBundleIdentifier == signedID,
                   installedExtensions.updateValue(ext, forKey: key) == nil else {
                 throw selectionFailure(.unexpectedProfileKeys)
             }
         }
-        for (key, _) in targetExtensions {
+        for key in targetExtensionKeys {
+            guard let signedID = targetSignedIDs[key] else {
+                throw selectionFailure(.unexpectedProfileKeys)
+            }
             if let profile = profiles[key] {
                 guard allowedKeys.insert(key).inserted else {
                     throw selectionFailure(.unexpectedProfileKeys)
                 }
-                if let reason = authorizationFailure(profile, signedID: key, extensionProfile: true) {
+                if let reason = authorizationFailure(profile, signedID: signedID, extensionProfile: true) {
                     throw selectionFailure(reason)
                 }
                 guard profile.teamIdentifier == main.teamIdentifier else {
@@ -428,9 +435,9 @@ final class RefreshAppOperation: BasePipelineOperation<InstallAppOperationContex
                 let installedProof = installedExtensions[key].map {
                     installedHostAuthorizesLegacyReuse($0, main: app, profile: main, certificate: certificate)
                 } ?? false
-                guard authorizes(main, signedID: key) || installedProof ||
-                    (context.validatedReuseMain && context.previouslyReusedExtensionIdentifiers.contains(key) &&
-                     key.hasPrefix(app.resignedBundleIdentifier + ".")) else {
+                guard authorizes(main, signedID: signedID) || installedProof ||
+                    (context.validatedReuseMain && context.previouslyReusedExtensionIdentifiers.contains(signedID) &&
+                     signedID.hasPrefix(app.resignedBundleIdentifier + ".")) else {
                     throw selectionFailure(app.bundleIdentifier == StoreApp.altstoreAppID ? .legacyHostProofUnavailable : .legacyProofUnavailable)
                 }
                 selected.append(main)

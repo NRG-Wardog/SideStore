@@ -6,7 +6,7 @@
         guard let error else { return [:] }
         return lcRefreshFailureFacts(error, sourceStep: "refreshReadiness")
     }
-    static func main() {
+    static func main() async {
         // Full transport result parity, plus finite negative classification.
         var cases = 0
         for modern in [false, true] {
@@ -99,6 +99,24 @@
         require(facts(pairing.asOperationError)["refresh_readiness_reason"] == nil, "Pairing gained recovery")
         let unrelatedStep = lcRefreshFailureFacts(OperationError.noVPN(reason: "synthetic"), sourceStep: "refreshApplication")
         require(unrelatedStep["refresh_readiness_reason"] == nil, "Recovery escaped readiness boundary")
+        var scans = 0
+        let missing = RefreshTransportPolicy.select(modernOS: true, mode: .localVPN,
+            pairing: .lockdown, utun: false, ipsec: false, coreDeviceSupported: true)
+        let network = FixtureWiFiNetwork(mode: .localVPN, overridePeer: "192.0.2.1", scan: { scans += 1; return true },
+            localVPNWiFiSnapshot: .init(generation: 1, observed: true, status: "satisfied", usesWiFi: true),
+            isWifiSatisfied: true)
+        let harness = FixtureWiFiReadiness(network: network, mode: .localVPN)
+        let configured = await network.connectionManager.configurationIdentity()
+        _ = await harness.observe(decision: missing)
+        require(scans == 0, "An absent configured peer admitted a probe")
+        _ = await harness.observe(decision: missing, owned: false, configuration: configured)
+        require(scans == 0, "Unowned request admitted a probe")
+        let observed = await harness.observe(decision: missing, configuration: configured)
+        if case .failure(.noVPN) = observed.result {} else {
+            preconditionFailure("A probe is not verified tunnel readiness")
+        }
+        _ = await harness.observe(decision: missing, configuration: configured)
+        require(scans == 1, "Cold readiness must perform exactly one probe per fixture run")
         FixtureOS.reset()
         print("VPN_TRANSPORT_RECOVERY_PASS transport_cases=144 actual_scanner=pass baseline_failure_reproduced=pass finite_exclusions=pass")
     }
