@@ -51,6 +51,12 @@ def producer_branch(text):
     return declaration(ready, '        if decision.transport == .unavailable {')
 
 
+def cold_probe_branch(text):
+    # Exact optional I/O gate inside the policy branch. Full async fixture
+    # executes it; the synchronous matrix exercises only classification.
+    return declaration(producer_branch(text), '                if owned, transientAllowed,')
+
+
 def wifi_readiness_branch(text):
     ready = declaration(text, '    private func readinessObservation(withNetworkCheck:')
     start = ready.index('        let readinessConfiguration = await network.connectionManager.configurationIdentity()')
@@ -69,23 +75,36 @@ def wifi_readiness_fixture(producer, observer, manager):
     return ('enum DeviceConnectionManager {\n' + identity + '\n}\n' + 'enum LocalVPNWiFiObservation {\n' + snapshot + '\n}\n' + r"""
 struct FixtureWiFiManager {
     let mode: DeviceConnectionMode
+    let overridePeer: String
     func configurationIdentity() async -> DeviceConnectionManager.ConfigurationIdentity {
-        .init(generation: 1, mode: mode, overridePeer: "", remotePeer: "")
+        .init(generation: 1, mode: mode, overridePeer: overridePeer, remotePeer: "")
     }
 }
 struct FixtureWiFiNetwork {
     let mode: DeviceConnectionMode
-    var connectionManager: FixtureWiFiManager { .init(mode: mode) }
+    var overridePeer = ""
+    var scan: () -> Bool = { false }
+    var connectionManager: FixtureWiFiManager { .init(mode: mode, overridePeer: overridePeer) }
+    func refreshEndpointValidated() async -> Bool { scan() }
     let localVPNWiFiSnapshot: LocalVPNWiFiObservation.Snapshot
     let isWifiSatisfied: Bool
     func logReadinessWiFiObservation(_ snapshot: LocalVPNWiFiObservation.Snapshot) {}
 }
+final class FixtureProbeState {
+    struct Value { var localVPNOnDemandProbeAttempted = false }
+    private var value = Value()
+    func with<T>(_ body: (inout Value) -> T) async -> T { body(&value) }
+}
+struct FixtureReadinessProvider { var hasActiveOwnedBatch = true }
 struct FixtureWiFiReadiness {
     let network: FixtureWiFiNetwork
     let mode: DeviceConnectionMode
+    var state = FixtureProbeState()
+    var deviceProvider = FixtureReadinessProvider()
     func getConnectionMode() async -> DeviceConnectionMode { mode }
     func observe(decision: RefreshTransportDecision, withNetworkCheck: Bool = true,
-                 owned: Bool = true, transientAllowed: Bool = true) async -> MinimuxerOwnedReadinessObservation {
+                 owned: Bool = true, transientAllowed: Bool = true,
+                 configuration: DeviceConnectionManager.ConfigurationIdentity? = nil) async -> MinimuxerOwnedReadinessObservation {
 """ + branch + recheck + "\n" + unavailable + r"""
         // This boundary means the extracted network/interface guards passed,
         // not that native device initialization or any mutation was executed.
@@ -161,7 +180,11 @@ def generate_source(root, include_operation_classifier=True, include_baseline=Tr
         swift += declaration(s['observer'], anchor).replace('    var ', '    static var ', 1) + '\n'
     swift += '}\n' + no_imports(s['policy']) + '\n'
     swift += 'struct FixtureGatewaySnapshot { let pairingFileType: PairingProtocol; let supportsCoreDeviceTransport: Bool }\n'
-    swift += readiness_helper(transport_snapshot(s['producer']), producer_branch(s['producer']))
+    classification = producer_branch(s['producer'])
+    cold = cold_probe_branch(s['producer'])
+    if classification.count(cold) != 1:
+        raise ValueError('Expected one exact async cold probe gate in the producer')
+    swift += readiness_helper(transport_snapshot(s['producer']), classification.replace(cold, '', 1))
     swift += wifi_readiness_fixture(s['producer'], s['observer'], s['connection_manager'])
     if include_operation_classifier:
         swift += no_imports(s['operation_error']) + '\n'
