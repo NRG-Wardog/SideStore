@@ -276,6 +276,9 @@ final class BackgroundRefreshAppsOperation: BaseStandaloneOperation<OperationCon
                 var row: [String: Any] = ["bundle_id": bundleIdentifier, "success": false,
                     "error_code": failure.underlyingCode, "error_domain": failure.underlyingDomain,
                     "error": failure.message, "failure": failure.wire]
+                if let installed = installedApps.first(where: { $0.bundleIdentifier == bundleIdentifier }) {
+                    row["name"] = installed.name
+                }
                 if let previous = previousExpirations[bundleIdentifier] { row["previous_expiration_date"] = previous }
                 if let verification = group.verification(for: bundleIdentifier) { row["verification"] = verification.wire }
                 serialized.append(row)
