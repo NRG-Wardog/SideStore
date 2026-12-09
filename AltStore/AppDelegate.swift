@@ -15498,12 +15498,6 @@ public enum CombinedVerification {
                   let success = strictBoolean(entry["success"]) else { return [:] }
             var item: [String: Any] = ["bundle_id": identifier, "success": success]
             for key in ["refreshed_date", "expiration_date", "previous_expiration_date"] { if let value = entry[key] as? Date { item[key] = value } }
-            if let name = entry["name"] as? String {
-                // Presentation only: printable ASCII, bounded, never an identity.
-                let scalars = name.unicodeScalars.filter { $0.isASCII && !CharacterSet.controlCharacters.contains($0) }
-                let safeName = String(scalars.prefix(80).map { Character($0) })
-                if !safeName.isEmpty { item["name"] = safeName }
-            }
             if let evidence = V3RefreshProfileEvidence(entry["verification"]) { item["verification"] = evidence.wire }
             if !success {
                 let native = NSError(domain: entry["error_domain"] as? String ?? "redacted", code: entry["error_code"] as? Int ?? 0,
