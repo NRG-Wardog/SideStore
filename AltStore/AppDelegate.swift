@@ -16058,6 +16058,10 @@ public struct CombinedFailure: Error, LocalizedError {
     public static let refreshSelectionPreconditions: Set<String> = ["missingTargetAppBundle", "missingRefreshProfiles", "missingInstalledRecord", "missingMainProfile", "missingVerifiedCertificate", "mainProfileIdentityMismatch", "mainProfileExpired", "mainProfileCertificateMismatch", "extensionOutsideParent", "extensionProfileIdentityMismatch", "extensionProfileExpired", "extensionProfileCertificateMismatch", "extensionTeamMismatch", "legacyProofUnavailable", "legacyHostProofUnavailable", "missingExtensionProfile", "unexpectedProfileKeys", "inconsistentProfileUUID", "unexpectedProfileUUID", "preservationIdentityUnavailable", "preservationMalformedProfile", "preservationEvidenceUnavailable", "preservationAuthorityConflict", "preservationUUIDConflict", "preservationAuthorizationChanged", "preservationExpiredCertificate", "preservationNotExtended", "preservationSnapshotChanged", "preservationPortalIdentityUnavailable"]
     /// Finite Apple-origin read observations, never provider text or a trust verdict.
     public static let preservationPortalIdentityKinds: Set<String> = ["invalidHTTPResponse", "httpFailure", "missingStatus", "unsuccessfulStatus", "missingList", "nullList", "malformedList", "malformedRecord", "conflictingRecord", "requestUnavailable", "emptyList", "noExactMatch", "ambiguousMatch", "caseOnlyMatch"]
+    // One finite token per unexpectedProfileKeys rejection site.
+    public static let selectionRejectionKinds: Set<String> = [
+        "duplicateTargetExtensionKey", "installedExtensionMismatch", "missingTargetExtension",
+        "duplicateExtensionProfile", "profileInventoryMismatch"]
     public static let appleProfileOriginKinds: Set<String> = ["requestUnavailable", "recordNotFound", "ambiguousRecord", "responseMismatch", "invalidResponse", "responseTooLarge", "operationCancelled", "operationExpired", "ownershipChanged"]
     public static let preservationConflictKinds: Set<String> = ["multipleIdentities", "alternateIdentity", "teamMismatch", "prefixMismatch", "signerMissing", "entitlementsDiffer", "certificatesDiffer", "devicesDiffer", "platformsDiffer", "embeddedDERDiffer", "displayMetadataDiffer", "otherAuthorityDiffer", "embeddedDERUnsupportedSigner", "embeddedDERSignerTimeInvalid", "embeddedDERVerificationFailed", "embeddedDERUnsupportedRepresentation", "embeddedDERBindingMismatch"]
     public static let preservationRefreshPreconditions: Set<String> = ["preservationIdentityUnavailable", "preservationMalformedProfile", "preservationEvidenceUnavailable", "preservationAuthorityConflict", "preservationUUIDConflict", "preservationAuthorizationChanged", "preservationExpiredCertificate", "preservationNotExtended", "preservationSnapshotChanged", "preservationPortalIdentityUnavailable"]
@@ -16128,6 +16132,12 @@ public struct CombinedFailure: Error, LocalizedError {
                 (reason == "peerProbeFailed" && fields["refresh_failure_kind"] == "invalidVPN") ||
                 (reason == "peerAddressUnavailable" && fields["refresh_failure_kind"] == "noDevice")
             if !eligible || fields.count > 20 { fields.removeValue(forKey: "refresh_readiness_reason") }
+        }
+        // The rejection site is only meaningful on the matching primary guard.
+        if let rejection = fields["profile_selection_rejection"] {
+            let eligible = fields["local_precondition"] == "unexpectedProfileKeys" &&
+                Self.selectionRejectionKinds.contains(rejection)
+            if !eligible || fields.count > 20 { fields.removeValue(forKey: "profile_selection_rejection") }
         }
         if !V3TemporaryAnisetteTrace.temporaryAnisetteTraceEnabled {
             fields.removeValue(forKey: V3TemporaryAnisetteTrace.contextKey)
@@ -16214,6 +16224,9 @@ public struct CombinedFailure: Error, LocalizedError {
             case "local_precondition":
                 guard fields["refresh_failure_kind"] == "invalidParameters",
                     Self.refreshLocalPreconditions.contains(text) else { return nil }
+            case "profile_selection_rejection":
+                guard fields["local_precondition"] == "unexpectedProfileKeys",
+                    Self.selectionRejectionKinds.contains(text) else { return nil }
             case "refresh_failure_kind":
                 guard ["invalidParameters", "invalidOperationContext", "notAuthenticated", "unknownResult",
                     "missingAppBundle", "missingProvisioningProfile", "certificateExpired", "certificateRevoked",
@@ -16431,7 +16444,21 @@ public struct CombinedFailure: Error, LocalizedError {
         case "legacyProofUnavailable": return "The installed app could not be linked to sufficient refresh evidence. This does not mean its signature is invalid. The app has not been replaced."
         case "legacyHostProofUnavailable": return "The older host app identity could not be safely verified for this refresh."
         case "missingExtensionProfile": return "A required app extension has no selected provisioning profile."
-        case "unexpectedProfileKeys": return "The profile selection contains unexpected app identities."
+        case "unexpectedProfileKeys":
+            switch signingContext["profile_selection_rejection"] {
+            case "duplicateTargetExtensionKey":
+                return "Two extensions of this app resolve to the same profile identity. No installation was started."
+            case "installedExtensionMismatch":
+                return "An installed extension does not match the extension identity being refreshed. No installation was started."
+            case "missingTargetExtension":
+                return "An extension profile refers to an extension that is no longer part of the app. No installation was started."
+            case "duplicateExtensionProfile":
+                return "More than one profile was supplied for the same extension identity. No installation was started."
+            case "profileInventoryMismatch":
+                return "The supplied profiles do not match the app and extension identities being refreshed. No installation was started."
+            default:
+                return "The profile selection contains unexpected app identities."
+            }
         case "inconsistentProfileUUID": return "The same profile UUID refers to conflicting profile contents."
         case "unexpectedProfileUUID": return "The profile selection contains an unexpected profile UUID."
         default: break
