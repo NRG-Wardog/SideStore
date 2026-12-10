@@ -3773,6 +3773,9 @@ struct V3RefreshAllAttemptState {
         if dispatched == "yes" && acknowledged != "yes" {
             return "Change may have been applied - verify before retrying"
         }
+        if failureKind == "noVPN" { return "LocalDevVPN is not connected" }
+        if failureKind == "invalidVPN" { return "LocalDevVPN connection is not valid" }
+        if failureKind == "noDevice" { return "Device connection is not ready" }
         if failureKind != "notRecorded" { return "Failed: \(failureKind)" }
         return ""
     }
@@ -16914,8 +16917,10 @@ public struct CombinedFailure: Error, LocalizedError {
     }
     public var safeMessage: String { messageWithoutDiagnosticCode + "\n" + diagnosticLabel }
     private var messageWithoutDiagnosticCode: String {
-        // A validated finite selection guard is a safe local observation, not a raw error.
-        if refreshSelectionPrecondition != nil, let local = localRefreshMessage { return local }
+        // A validated finite local guard is a safe local observation, not a raw
+        // error. It covers selection preconditions, VPN readiness and the
+        // certificate-verification observation.
+        if let local = localRefreshMessage { return local }
         if operation == "refresh", safeCause == nil {
             return "Refresh failed during \(stage.rawValue), but no safe underlying cause was available."
         }
