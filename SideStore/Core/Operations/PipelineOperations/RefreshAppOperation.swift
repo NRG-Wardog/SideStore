@@ -32,13 +32,16 @@ struct V3RefreshSelectionFailure: Error, Sendable {
     let appleProfileOrigin: String?
     let portalIdentity: String?
     let selectionRejection: String?
+    let selectionEvidence: String?
     init(reason: Reason, scope: Scope, preservationConflict: String? = nil, cmsSignerDiagnostic: String? = nil,
-          appleProfileOrigin: String? = nil, portalIdentity: String? = nil, selectionRejection: String? = nil) {
+          appleProfileOrigin: String? = nil, portalIdentity: String? = nil, selectionRejection: String? = nil,
+          selectionEvidence: String? = nil) {
         self.reason = reason; self.scope = scope; self.preservationConflict = preservationConflict
         self.cmsSignerDiagnostic = cmsSignerDiagnostic
         self.appleProfileOrigin = appleProfileOrigin
         self.portalIdentity = portalIdentity
         self.selectionRejection = selectionRejection
+        self.selectionEvidence = selectionEvidence
     }
     // This producer is also extracted independently of the wire model. Validate
     // here AND at the receiving boundary; never forward arbitrary error text.
@@ -64,12 +67,31 @@ struct V3RefreshSelectionFailure: Error, Sendable {
     static let selectionRejectionKinds: Set<String> = [
         "duplicateTargetExtensionKey", "installedExtensionMismatch", "missingTargetExtension",
         "duplicateExtensionProfile", "profileInventoryMismatch"]
+    static let selectionEvidencePattern = "^ps1\\|expected=\\d{1,4}\\|actual=\\d{1,4}\\|missing=\\d{1,4}\\|unexpected=\\d{1,4}\\|identity=(matched|missingTarget|unexpectedInstalled|duplicateTarget|duplicateProfile|inventoryMismatch)\\|cached=(\\d{4}-\\d\\d-\\d\\dT\\d\\d:\\d\\d:\\d\\dZ|unavailable)\\|authoritative=(\\d{4}-\\d\\d-\\d\\dT\\d\\d:\\d\\d:\\d\\dZ|unavailable)\\|source=(cachedOnly|readback|mixed)\\|at=\\d{4}-\\d\\d-\\d\\dT\\d\\d:\\d\\d:\\d\\dZ\\|certificate=(valid|expired|unknown)\\|preservation=(preserved|notAuthorized|notApplicable|unknown)$"
+    static func validSelectionEvidence(_ value: String) -> Bool {
+        value.utf8.count <= 320 && value.range(of: selectionEvidencePattern, options: .regularExpression) != nil
+    }
+    // One bounded summary of the observed selection inputs. It never carries a
+    // bundle identifier or profile payload, only counts, categories and dates.
+    static func selectionEvidence(expected: Int, actual: Int, identity: String,
+                                  cached: Date?, authoritative: Date?, source: String,
+                                  at: Date, certificate: String, preservation: String) -> String {
+        let formatter = ISO8601DateFormatter()
+        func date(_ value: Date?) -> String { value.map { formatter.string(from: $0) } ?? "unavailable" }
+        let boundedExpected = min(max(0, expected), 1024)
+        let boundedActual = min(max(0, actual), 1024)
+        return "ps1|expected=\\(boundedExpected)|actual=\\(boundedActual)|missing=\\(max(0, boundedExpected - boundedActual))|unexpected=\\(max(0, boundedActual - boundedExpected))|identity=\\(identity)|cached=\\(date(cached))|authoritative=\\(date(authoritative))|source=\\(source)|at=\\(formatter.string(from: at))|certificate=\\(certificate)|preservation=\\(preservation)"
+    }
     var facts: [String: String] {
         var result = ["refresh_failure_kind": "invalidParameters", "local_precondition": reason.rawValue,
                       "refresh_target_scope": scope.rawValue]
         if reason == .unexpectedProfileKeys, let detail = selectionRejection,
            Self.selectionRejectionKinds.contains(detail) {
             result["profile_selection_rejection"] = detail
+        }
+        if reason == .unexpectedProfileKeys, let evidence = selectionEvidence,
+           Self.validSelectionEvidence(evidence) {
+            result["profile_selection_evidence"] = evidence
         }
         if reason == .preservationPortalIdentityUnavailable, scope == .nonHost,
            let detail = portalIdentity, detail.utf8.count <= 32, Self.portalIdentityKinds.contains(detail) {
@@ -298,14 +320,16 @@ final class RefreshAppOperation: BasePipelineOperation<InstallAppOperationContex
     }
 
     private func selectionFailure(_ reason: V3RefreshSelectionFailure.Reason,
-                                  rejection: String? = nil) -> V3RefreshSelectionFailure {
+                                  rejection: String? = nil,
+                                  evidence: String? = nil) -> V3RefreshSelectionFailure {
         let scope: V3RefreshSelectionFailure.Scope
         // The immutable operation identity avoids reading a managed object off
         // its queue when an early context guard fails.
         let originalID = context.bundleIdentifier
         scope = originalID.isEmpty ? .unknown : (originalID == StoreApp.altstoreAppID ? .host : .nonHost)
         debugLog("[V3_REFRESH_SELECTION] guard=\(reason.rawValue) scope=\(scope.rawValue) rejection=\(rejection ?? "none")")
-        return V3RefreshSelectionFailure(reason: reason, scope: scope, selectionRejection: rejection)
+        return V3RefreshSelectionFailure(reason: reason, scope: scope,
+                                         selectionRejection: rejection, selectionEvidence: evidence)
     }
 
     private func extensionProfileKey(_ ext: InstalledExtension, main: InstalledApp) throws -> String {
@@ -415,6 +439,13 @@ final class RefreshAppOperation: BasePipelineOperation<InstallAppOperationContex
         // on its parent; the dictionary key is not proof of that identity.
         var targetSignedIDs: [String: String] = [:]
         var targetExtensionKeys: [String] = []
+        func selectionEvidence(_ expected: Int, _ actual: Int, _ identity: String) -> String {
+            V3RefreshSelectionFailure.selectionEvidence(expected: expected, actual: actual, identity: identity,
+                cached: app.expirationDate, authoritative: main.expirationDate, source: "mixed",
+                at: verificationNow(),
+                certificate: certificate.expiry > verificationNow() ? "valid" : "expired",
+                preservation: context.isPreservationRefresh ? "unknown" : "notApplicable")
+        }
         for targetExtension in targetAppBundle.appExtensions {
             let parentID = targetAppBundle.bundleIdentifier
             guard targetExtension.bundleIdentifier.hasPrefix(parentID + ".") else {
@@ -424,7 +455,7 @@ final class RefreshAppOperation: BasePipelineOperation<InstallAppOperationContex
             let key = context.targetBundleIdentifier + suffix
             let signedID = app.resignedBundleIdentifier + suffix
             guard targetSignedIDs.updateValue(signedID, forKey: key) == nil else {
-                throw selectionFailure(.unexpectedProfileKeys, rejection: "duplicateTargetExtensionKey")
+                throw selectionFailure(.unexpectedProfileKeys, rejection: "duplicateTargetExtensionKey", evidence: selectionEvidence(targetAppBundle.appExtensions.count, targetSignedIDs.count, "duplicateTarget"))
             }
             targetExtensionKeys.append(key)
         }
@@ -433,16 +464,16 @@ final class RefreshAppOperation: BasePipelineOperation<InstallAppOperationContex
             let key = try extensionProfileKey(ext, main: app)
             guard let signedID = targetSignedIDs[key], ext.resignedBundleIdentifier == signedID,
                   installedExtensions.updateValue(ext, forKey: key) == nil else {
-                throw selectionFailure(.unexpectedProfileKeys, rejection: "installedExtensionMismatch")
+                throw selectionFailure(.unexpectedProfileKeys, rejection: "installedExtensionMismatch", evidence: selectionEvidence(targetSignedIDs.count, app.appExtensions.count, "unexpectedInstalled"))
             }
         }
         for key in targetExtensionKeys {
             guard let signedID = targetSignedIDs[key] else {
-                throw selectionFailure(.unexpectedProfileKeys, rejection: "missingTargetExtension")
+                throw selectionFailure(.unexpectedProfileKeys, rejection: "missingTargetExtension", evidence: selectionEvidence(targetExtensionKeys.count, targetSignedIDs.count, "missingTarget"))
             }
             if let profile = profiles[key] {
                 guard allowedKeys.insert(key).inserted else {
-                    throw selectionFailure(.unexpectedProfileKeys, rejection: "duplicateExtensionProfile")
+                    throw selectionFailure(.unexpectedProfileKeys, rejection: "duplicateExtensionProfile", evidence: selectionEvidence(targetExtensionKeys.count, allowedKeys.count, "duplicateProfile"))
                 }
                 if let reason = authorizationFailure(profile, signedID: signedID, extensionProfile: true) {
                     throw selectionFailure(reason)
@@ -481,7 +512,7 @@ final class RefreshAppOperation: BasePipelineOperation<InstallAppOperationContex
         }
         let suppliedUUIDs = Set(profiles.values.map { $0.uuid })
         let selectedUUIDs = Set(selected.map { $0.uuid })
-        guard Set(profiles.keys) == allowedKeys else { throw selectionFailure(.unexpectedProfileKeys, rejection: "profileInventoryMismatch") }
+        guard Set(profiles.keys) == allowedKeys else { throw selectionFailure(.unexpectedProfileKeys, rejection: "profileInventoryMismatch", evidence: selectionEvidence(allowedKeys.count, profiles.count, "inventoryMismatch")) }
         guard duplicateUUIDsAreConsistent else { throw selectionFailure(.inconsistentProfileUUID) }
         guard suppliedUUIDs == selectedUUIDs else { throw selectionFailure(.unexpectedProfileUUID) }
         return ProfileSelection(profiles: selected, certificateSerial: certificate.serial,

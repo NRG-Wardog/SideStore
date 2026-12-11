@@ -16062,6 +16062,10 @@ public struct CombinedFailure: Error, LocalizedError {
     public static let selectionRejectionKinds: Set<String> = [
         "duplicateTargetExtensionKey", "installedExtensionMismatch", "missingTargetExtension",
         "duplicateExtensionProfile", "profileInventoryMismatch"]
+    public static let profileSelectionEvidencePattern = "^ps1\\|expected=\\d{1,4}\\|actual=\\d{1,4}\\|missing=\\d{1,4}\\|unexpected=\\d{1,4}\\|identity=(matched|missingTarget|unexpectedInstalled|duplicateTarget|duplicateProfile|inventoryMismatch)\\|cached=(\\d{4}-\\d\\d-\\d\\dT\\d\\d:\\d\\d:\\d\\dZ|unavailable)\\|authoritative=(\\d{4}-\\d\\d-\\d\\dT\\d\\d:\\d\\d:\\d\\dZ|unavailable)\\|source=(cachedOnly|readback|mixed)\\|at=\\d{4}-\\d\\d-\\d\\dT\\d\\d:\\d\\d:\\d\\dZ\\|certificate=(valid|expired|unknown)\\|preservation=(preserved|notAuthorized|notApplicable|unknown)$"
+    public static func validProfileSelectionEvidence(_ value: String) -> Bool {
+        value.utf8.count <= 320 && value.range(of: profileSelectionEvidencePattern, options: .regularExpression) != nil
+    }
     public static let appleProfileOriginKinds: Set<String> = ["requestUnavailable", "recordNotFound", "ambiguousRecord", "responseMismatch", "invalidResponse", "responseTooLarge", "operationCancelled", "operationExpired", "ownershipChanged"]
     public static let preservationConflictKinds: Set<String> = ["multipleIdentities", "alternateIdentity", "teamMismatch", "prefixMismatch", "signerMissing", "entitlementsDiffer", "certificatesDiffer", "devicesDiffer", "platformsDiffer", "embeddedDERDiffer", "displayMetadataDiffer", "otherAuthorityDiffer", "embeddedDERUnsupportedSigner", "embeddedDERSignerTimeInvalid", "embeddedDERVerificationFailed", "embeddedDERUnsupportedRepresentation", "embeddedDERBindingMismatch"]
     public static let preservationRefreshPreconditions: Set<String> = ["preservationIdentityUnavailable", "preservationMalformedProfile", "preservationEvidenceUnavailable", "preservationAuthorityConflict", "preservationUUIDConflict", "preservationAuthorizationChanged", "preservationExpiredCertificate", "preservationNotExtended", "preservationSnapshotChanged", "preservationPortalIdentityUnavailable"]
@@ -16227,6 +16231,9 @@ public struct CombinedFailure: Error, LocalizedError {
             case "profile_selection_rejection":
                 guard fields["local_precondition"] == "unexpectedProfileKeys",
                     Self.selectionRejectionKinds.contains(text) else { return nil }
+            case "profile_selection_evidence":
+                guard fields["local_precondition"] == "unexpectedProfileKeys",
+                    Self.validProfileSelectionEvidence(text) else { return nil }
             case "refresh_failure_kind":
                 guard ["invalidParameters", "invalidOperationContext", "notAuthenticated", "unknownResult",
                     "missingAppBundle", "missingProvisioningProfile", "certificateExpired", "certificateRevoked",
