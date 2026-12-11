@@ -5067,6 +5067,11 @@ struct V3OperationFailureDetails {
             return .blocked
         }
         if retryable == false { return .blocked }
+        // An installation whose mutation state is unknown must never offer an
+        // unconditional retry: reconcile against device state first.
+        if ["install", "update", "installURL", "installSharedIPA"].contains(operation), retryable == nil {
+            return .blocked
+        }
         if stage == CombinedFailure.Stage.authentication.rawValue ||
            stage == CombinedFailure.Stage.filePreparation.rawValue ||
            safeCause == CombinedFailure.SafeCause.certificateUnavailable.rawValue ||
@@ -14159,7 +14164,18 @@ final class V3OperationCenter {
         // paths, or auth secrets ever leave the SideStore process.
         // The session id is the end-to-end correlation identifier.
         let classifiedError = V3HeadlessPairingFailure.tagIfInvalidPairing(error)
-        let failure = CombinedFailure.capture(classifiedError, operation: kind, stage: stage, id: id)
+        var failure = CombinedFailure.capture(classifiedError, operation: kind, stage: stage, id: id)
+        if ["install", "installURL", "installSharedIPA", "update"].contains(kind) {
+            // V3_INSTALL_MUTATION_EVIDENCE_V1: the verification record is the
+            // only authority for what the device may already have applied.
+            // Admission without evidence is fail-closed, and a dispatched or
+            // acknowledged mutation is never offered as a blind retry.
+            let verification = sessions[id]?.group?.verificationSnapshot().values.first
+            let observedBoundary = V3InstallFailureBoundary.forPhase(sessions[id]?.phase.phase ?? .working)
+            let evidence = V3InstallMutationEvidence(verification: verification, boundary: observedBoundary)
+            failure = failure.applyingInstallEvidence(
+                boundary: evidence.resolvedBoundary(observed: observedBoundary), evidence: evidence)
+        }
         var terminal: [String: Any] = ["state": "failed", "stage": failure.stage.rawValue,
             "code": failure.code.rawValue, "message": failure.message,
             "technical": failure.technicalDetails, "failure": failure.wire]
