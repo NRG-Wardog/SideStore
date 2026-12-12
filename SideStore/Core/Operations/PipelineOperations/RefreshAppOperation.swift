@@ -80,7 +80,7 @@ struct V3RefreshSelectionFailure: Error, Sendable {
         func date(_ value: Date?) -> String { value.map { formatter.string(from: $0) } ?? "unavailable" }
         let boundedExpected = min(max(0, expected), 1024)
         let boundedActual = min(max(0, actual), 1024)
-        return "ps1|expected=\\(boundedExpected)|actual=\\(boundedActual)|missing=\\(max(0, boundedExpected - boundedActual))|unexpected=\\(max(0, boundedActual - boundedExpected))|identity=\\(identity)|cached=\\(date(cached))|authoritative=\\(date(authoritative))|source=\\(source)|at=\\(formatter.string(from: at))|certificate=\\(certificate)|preservation=\\(preservation)"
+        return "ps1|expected=\(boundedExpected)|actual=\(boundedActual)|missing=\(max(0, boundedExpected - boundedActual))|unexpected=\(max(0, boundedActual - boundedExpected))|identity=\(identity)|cached=\(date(cached))|authoritative=\(date(authoritative))|source=\(source)|at=\(formatter.string(from: at))|certificate=\(certificate)|preservation=\(preservation)"
     }
     var facts: [String: String] {
         var result = ["refresh_failure_kind": "invalidParameters", "local_precondition": reason.rawValue,
@@ -440,8 +440,11 @@ final class RefreshAppOperation: BasePipelineOperation<InstallAppOperationContex
         var targetSignedIDs: [String: String] = [:]
         var targetExtensionKeys: [String] = []
         func selectionEvidence(_ expected: Int, _ actual: Int, _ identity: String) -> String {
+            // At selection time only cached metadata and the fetched candidate
+            // profile exist; the installed-profile readback is the authority and
+            // has not happened yet, so it is reported as unavailable.
             V3RefreshSelectionFailure.selectionEvidence(expected: expected, actual: actual, identity: identity,
-                cached: app.expirationDate, authoritative: main.expirationDate, source: "mixed",
+                cached: app.expirationDate, authoritative: nil, source: "cachedOnly",
                 at: verificationNow(),
                 certificate: certificate.expiry > verificationNow() ? "valid" : "expired",
                 preservation: context.isPreservationRefresh ? "unknown" : "notApplicable")
