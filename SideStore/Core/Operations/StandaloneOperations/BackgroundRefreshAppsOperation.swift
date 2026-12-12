@@ -34,6 +34,10 @@ private let ReceivedApplicationState: @convention(c) (CFNotificationCenter?, Uns
 
 final class BackgroundRefreshAppsOperation: BaseStandaloneOperation<OperationContext, [String: Result<InstalledApp, Error>]>, @unchecked Sendable {
     let installedApps: [InstalledApp]
+    // PRE_REFRESH_BASELINE: InstalledApp is a Core Data object whose expiration
+    // advances during the refresh. Capture each target's expiration before any
+    // mutation so the terminal manifest can report an honest before/after.
+    private let previousExpirations: [String: Date]
     
     var presentsFinishedNotification: Bool = true
     var ignoresServerNotFoundError: Bool = true
@@ -45,6 +49,11 @@ final class BackgroundRefreshAppsOperation: BaseStandaloneOperation<OperationCon
     
     init(installedApps: [InstalledApp], context: OperationContext) throws {
         self.installedApps = installedApps
+        var previous: [String: Date] = [:]
+        for app in installedApps where previous[app.bundleIdentifier] == nil {
+            previous[app.bundleIdentifier] = app.expirationDate
+        }
+        self.previousExpirations = previous
         try super.init(context: context)
     }
 
@@ -257,6 +266,7 @@ final class BackgroundRefreshAppsOperation: BaseStandaloneOperation<OperationCon
                 var row: [String: Any] = ["bundle_id": bundleIdentifier, "name": app.name,
                     "success": true, "refreshed_date": app.refreshedDate,
                     "expiration_date": app.expirationDate]
+                if let previous = previousExpirations[bundleIdentifier] { row["previous_expiration_date"] = previous }
                 if let verification = group.verification(for: bundleIdentifier) { row["verification"] = verification.wire }
                 serialized.append(row)
             case .failure(let error):
@@ -266,6 +276,10 @@ final class BackgroundRefreshAppsOperation: BaseStandaloneOperation<OperationCon
                 var row: [String: Any] = ["bundle_id": bundleIdentifier, "success": false,
                     "error_code": failure.underlyingCode, "error_domain": failure.underlyingDomain,
                     "error": failure.message, "failure": failure.wire]
+                if let installed = installedApps.first(where: { $0.bundleIdentifier == bundleIdentifier }) {
+                    row["name"] = installed.name
+                }
+                if let previous = previousExpirations[bundleIdentifier] { row["previous_expiration_date"] = previous }
                 if let verification = group.verification(for: bundleIdentifier) { row["verification"] = verification.wire }
                 serialized.append(row)
             }
@@ -337,8 +351,8 @@ final class BackgroundRefreshAppsOperation: BaseStandaloneOperation<OperationCon
                     throw error
                 }
                 
-                content.title = NSLocalizedString("Refresh Results", comment: "")
-                content.body = NSLocalizedString("The operation completed. Open the app to review verification and expiration.", comment: "")
+                content.title = NSLocalizedString("Refresh Installation Finished", comment: "")
+                content.body = NSLocalizedString("Installation finished. Open the app to review renewal verification and expiration; success is not yet confirmed.", comment: "")
             } catch let opError as OperationError {
                 switch opError {
                 case .noConnection, .noVPN, .noInstalledApps:

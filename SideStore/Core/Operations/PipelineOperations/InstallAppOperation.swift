@@ -255,10 +255,16 @@ final class InstallAppOperation: BasePipelineOperation<InstallAppOperationContex
         // observe cancellation. Commit the already acknowledged replacement now;
         // no admission check may abandon this owned accounting after dispatch.
         if context.legacyReplacementBinding != nil {
-            try await backgroundContext.perform {
-                try V3MutationPersistencePolicy.persistResult(hasChanges: backgroundContext.hasChanges) {
-                    try backgroundContext.save()
+            do {
+                try await backgroundContext.perform {
+                    try V3MutationPersistencePolicy.persistResult(hasChanges: backgroundContext.hasChanges) {
+                        try backgroundContext.save()
+                    }
                 }
+            } catch {
+                // The device mutation already happened; a failed durable write is
+                // a persistence outcome, never another installation request.
+                throw V3RefreshFailureBoundary.refreshRecordUpdate.preserving(error)
             }
         }
 
@@ -426,7 +432,16 @@ final class InstallAppOperation: BasePipelineOperation<InstallAppOperationContex
             let resignedBundleID = resignedAppExtensionBundle.bundleIdentifier
             var customAppExBundleID: String? = nil
             if context.customBundleIdentifier != nil {
-                customAppExBundleID = resignedBundleID.replacingOccurrences(of: resignedParentBundleID, with: targetParentBundleID)
+                // V3_CLONE_EXTENSION_IDENTITY_V1: rebase only the leading parent
+                // component. A global replacement also rewrites a suffix that
+                // repeats the parent identifier, installing the extension under
+                // the wrong identity. Fail closed when the appex is not a child.
+                guard let rebased = V3ExtensionIdentifier.rebase(resignedBundleID,
+                    from: resignedParentBundleID, to: targetParentBundleID) else {
+                    throw OperationError.invalidApp(
+                        reason: "The signed extension identity does not start with its parent bundle identifier.")
+                }
+                customAppExBundleID = rebased
             }
             
             self.debugLog("[InstallAppOperation] Extension bundle mapping resolved.")
