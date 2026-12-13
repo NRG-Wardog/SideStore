@@ -97,6 +97,8 @@ class Contract(unittest.TestCase):
    self.skipTest('swiftc unavailable; native qualification required')
   production=source('SideStore/Core/Operations/PipelineOperations/RefreshAppOperation.swift')
   operation='\n'.join(line for line in production.splitlines() if not line.startswith('import '))
+  fetch=source('SideStore/Core/Operations/PipelineOperations/FetchProvisioningProfilesOperation.swift')
+  mapping=fetch[fetch.index('enum V3ExtensionIdentifier {'):fetch.index('class FetchProvisioningProfilesOperation:')]
   def declaration(text, marker):
    start=text.index(marker); end=text.index('{',start)+1; depth=1
    while depth:
@@ -117,7 +119,7 @@ class Contract(unittest.TestCase):
   install=install[install.index('        // Read-only baseline on the same owned batch.'):install.index('        if !isDifferentSideStore && !isSelfReinstall && !isSideBackup {\n            // Capture what the signer actually installed, separately from the')]
   installGlue='\nextension InstallationHarness { func runInstall(resignedAppBundle:FixtureSignedBundle,certificate:FixtureSigningCertificate,isSelfReinstall:Bool=false,isSideBackup:Bool=false) async throws { let installedApp=context.dbBackgroundContext.app; let bundleID="synthetic";\n'+install+'\n} }\n'
   singleAttempt=declaration(source('SideStore/Core/DeviceApi/MinimuxerWrapper.swift'),'func installPreservationProvisioningProfile(')
-  fixture=singleAttempt+'\n'+source('SideStore/Core/Operations/PipelineOperations/PreservedProfileDecoder.swift')+'\n'+replacementBinding+'\n'+registry+'\n'+source('tests/refresh_truth/operation_doubles.swift')+'\n'+operation+'\n'+policy+glue+group+installGlue+source('tests/refresh_truth/operation_cases.swift')
+  fixture=singleAttempt+'\n'+source('SideStore/Core/Operations/PipelineOperations/PreservedProfileDecoder.swift')+'\n'+replacementBinding+'\n'+registry+'\n'+mapping+'\n'+source('tests/refresh_truth/operation_doubles.swift')+'\n'+operation+'\n'+policy+glue+group+installGlue+source('tests/refresh_truth/operation_cases.swift')
   with tempfile.TemporaryDirectory(prefix='refresh-truth-operation-') as temporary:
    root=pathlib.Path(temporary).resolve(); src=root/'Fixture.swift'; exe=root/'fixture'
    src.write_text(fixture)
@@ -140,6 +142,6 @@ class Contract(unittest.TestCase):
    report=json.loads(result.stdout)
    self.assertEqual(report['schema'],'refresh-truth-operation-v1');self.assertEqual(report['status'],'PASS')
    self.assertEqual(report['failed_cases'],[])
-   self.assertEqual(len(report['cases']),69);self.assertEqual(len(set(report['cases'])),69)
+   self.assertEqual(len(report['cases']),78);self.assertEqual(len(set(report['cases'])),78)
    print(json.dumps(report,sort_keys=True))
 if __name__=='__main__': unittest.main()

@@ -142,11 +142,109 @@ enum V3PreservationPostDispatchFailure: LocalizedError, Sendable {
     }
 }
 
+// V3_INSTALLED_PROFILE_OBSERVATION_V1: bounded, read-only view of the installed
+// profile store taken before selection. It never mutates the app, its container
+// or its signing identity, and it grants no authorization. Only the profile
+// bytes the device actually returns are authoritative; cached Core Data dates
+// are retained as a separately labelled fallback.
+struct V3InstalledProfileObservation: Sendable, Equatable {
+    enum Source: String, Sendable, Equatable { case readback, mixed, cachedOnly }
+    enum Match: String, Sendable, Equatable { case matched, missing, ambiguous, duplicate, unavailable }
+    struct Role: Sendable, Equatable {
+        let expiration: Date
+        let profileCount: Int
+        let distinctPayloads: Int
+        let teamMismatch: Bool
+    }
+    struct Extension: Sendable, Equatable {
+        let match: Match
+        let role: Role?
+    }
+    let source: Source
+    let mainMatch: Match
+    let main: Role?
+    let extensions: [Extension]
+    let extensionsObserved: Bool
+    let cachedExpiration: Date?
+    let observedAt: Date
+    let inventoryCount: Int
+    let unreadableCount: Int
+
+    var authoritativeExpiration: Date? { main?.expiration }
+    // A true value means every matching main payload has expired. A false value
+    // means at least one matching payload is still valid, not that iOS selects it.
+    var mainExpired: Bool? { main.map { $0.expiration <= observedAt } }
+    var extensionExpiredCount: Int {
+        extensions.compactMap(\.role).filter { $0.expiration <= observedAt }.count
+    }
+    var effectiveExpired: Bool? {
+        if let main { return main.expiration <= observedAt }
+        if let cachedExpiration { return cachedExpiration <= observedAt }
+        return nil
+    }
+
+    static func unavailable(cachedExpiration: Date?, observedAt: Date) -> Self {
+        Self(source: .cachedOnly, mainMatch: .unavailable, main: nil, extensions: [],
+             extensionsObserved: false, cachedExpiration: cachedExpiration,
+             observedAt: observedAt, inventoryCount: 0, unreadableCount: 0)
+    }
+
+    static func evaluate(inventory: [ALTProvisioningProfile], unreadable: Int,
+                         mainSignedID: String, extensionSignedIDs: [String], teamID: String?,
+                         cachedExpiration: Date?, observedAt: Date) -> Self {
+        let main = resolve(mainSignedID, in: inventory, teamID: teamID)
+        let extensions = extensionSignedIDs.map { signedID -> Extension in
+            let resolved = resolve(signedID, in: inventory, teamID: teamID)
+            return Extension(match: resolved.match, role: resolved.role)
+        }
+        return Self(source: unreadable == 0 ? .readback : .mixed, mainMatch: main.match,
+                    main: main.role, extensions: extensions, extensionsObserved: true,
+                    cachedExpiration: cachedExpiration, observedAt: observedAt,
+                    inventoryCount: inventory.count, unreadableCount: unreadable)
+    }
+
+    private enum Rank: Int, Comparable {
+        case star = 1, wildcard = 2, exact = 3
+        static func < (lhs: Rank, rhs: Rank) -> Bool { lhs.rawValue < rhs.rawValue }
+    }
+    private static func rank(_ pattern: String, signedID: String) -> Rank? {
+        if pattern == signedID { return .exact }
+        if pattern == "*" { return .star }
+        if pattern.hasSuffix(".*"), signedID.hasPrefix(String(pattern.dropLast())) { return .wildcard }
+        return nil
+    }
+    private static func resolve(_ signedID: String, in inventory: [ALTProvisioningProfile],
+                                teamID: String?) -> (match: Match, role: Role?) {
+        guard !signedID.isEmpty else { return (.missing, nil) }
+        let candidates = inventory.compactMap { profile -> (ALTProvisioningProfile, Rank)? in
+            guard let rank = rank(profile.bundleIdentifier, signedID: signedID) else { return nil }
+            return (profile, rank)
+        }
+        guard let best = candidates.map({ $0.1 }).max() else { return (.missing, nil) }
+        let bestCandidates = candidates.filter { $0.1 == best }.map { $0.0 }
+        // Latest lifetime: expired only when every matching payload is expired.
+        let role = Role(expiration: bestCandidates.map(\.expirationDate).max()!,
+                        profileCount: bestCandidates.count,
+                        distinctPayloads: Set(bestCandidates.map(\.data)).count,
+                        teamMismatch: teamID.map { team in
+                            bestCandidates.contains { $0.teamIdentifier != team }
+                        } ?? false)
+        if Set(bestCandidates.map(\.bundleIdentifier)).count > 1 { return (.ambiguous, role) }
+        if role.distinctPayloads > 1 { return (.duplicate, role) }
+        return (.matched, role)
+    }
+}
+
 final class RefreshAppOperation: BasePipelineOperation<InstallAppOperationContext, InstalledApp>, @unchecked Sendable {
     
     // Set before execution; only refresh pipelines supply this owned admission.
     var refreshAdmission: (() throws -> Void)?
     var verificationNow: () -> Date = Date.init
+    // Pre-selection read-only observation. Set before selectProfiles runs so
+    // selection evidence can distinguish cached metadata from installed truth.
+    private(set) var installedProfileObservation: V3InstalledProfileObservation?
+    // Fully decoded pre-mutation inventory, reused as the verification baseline.
+    private var observedBaselineProfiles: [ALTProvisioningProfile]?
 
     override func execute(parentProgress: Progress?) async throws -> InstalledApp {
         let startTime = CFAbsoluteTimeGetCurrent()
@@ -166,8 +264,28 @@ final class RefreshAppOperation: BasePipelineOperation<InstallAppOperationContex
             throw selectionFailure(.missingTargetAppBundle)
         }
         let dbContext = self.context.dbBackgroundContext
-        let selection = try await dbContext.perform { try self.selectProfiles(profiles, in: dbContext) }
-        var before = await self.readProfilesWithoutMutation()
+        // Observe installed truth before selection. The preservation path already
+        // owns a fresh readback baseline from its fetch step; every other path
+        // reads here, read-only, and reuses that inventory as its pre-mutation
+        // baseline so the device is not queried twice.
+        let readsBeforeSelection = !self.context.isPreservationRefresh
+        let preflightRead: InstalledProfileRead?
+        if readsBeforeSelection {
+            try Task.checkCancellation()
+            preflightRead = await self.readInstalledProfilesForObservation()
+            // A partially decoded inventory is unknown, never a fabricated baseline.
+            if let preflightRead, preflightRead.unreadable == 0 { self.observedBaselineProfiles = preflightRead.profiles } else { self.observedBaselineProfiles = nil }
+        } else {
+            preflightRead = nil
+        }
+        let selection = try await dbContext.perform {
+            self.installedProfileObservation = self.makeInstalledProfileObservation(preflightRead, in: dbContext)
+            return try self.selectProfiles(profiles, in: dbContext)
+        }
+        var before = self.observedBaselineProfiles
+        if self.context.isPreservationRefresh {
+            before = await self.readProfilesWithoutMutation()
+        }
         try refreshAdmission?()
         self.setProgress(10)
         
@@ -312,6 +430,68 @@ final class RefreshAppOperation: BasePipelineOperation<InstallAppOperationContex
         return await V3RefreshVerification.readProfiles(context.readInstalledProvisioningProfiles)
     }
 
+    private struct InstalledProfileRead {
+        let profiles: [ALTProvisioningProfile]
+        let unreadable: Int
+    }
+
+    // Read-only misagent inventory. It never installs, removes, re-signs or
+    // replaces anything; failure only degrades the observation to cachedOnly.
+    private func readInstalledProfilesForObservation() async -> InstalledProfileRead? {
+        guard let read = context.readInstalledProvisioningProfiles else { return nil }
+        do {
+            let bytes = try await read()
+            guard bytes.count <= 1024 else { return nil }
+            var total = 0
+            for data in bytes {
+                let (next, overflow) = total.addingReportingOverflow(data.count)
+                guard !overflow, !data.isEmpty, data.count <= 1_048_576, next <= 32 * 1024 * 1024 else { return nil }
+                total = next
+            }
+            if context.isPreservationRefresh { try V3PreservationRefreshState.checkInventoryBounds(bytes) }
+            var profiles: [ALTProvisioningProfile] = []
+            var unreadable = 0
+            for data in bytes {
+                do { profiles.append(try ALTProvisioningProfile(data: data)) }
+                catch { unreadable += 1 }
+            }
+            return InstalledProfileRead(profiles: profiles, unreadable: unreadable)
+        } catch { return nil }
+    }
+
+    // Runs inside the same database transaction as selection, so cached fields
+    // are read on their owning queue and the observation is already available
+    // to selectProfiles.
+    private func makeInstalledProfileObservation(_ read: InstalledProfileRead?,
+                                                 in db: NSManagedObjectContext) -> V3InstalledProfileObservation {
+        let now = verificationNow()
+        guard let original = context.installedApp,
+              let app = db.object(with: original.objectID) as? InstalledApp else {
+            return .unavailable(cachedExpiration: nil, observedAt: now)
+        }
+        if let read {
+            return V3InstalledProfileObservation.evaluate(inventory: read.profiles,
+                unreadable: read.unreadable,
+                mainSignedID: app.resignedBundleIdentifier,
+                extensionSignedIDs: app.appExtensions.map(\.resignedBundleIdentifier),
+                teamID: app.team?.identifier, cachedExpiration: app.expirationDate,
+                observedAt: now)
+        }
+        if let baseline = context.preservationRefreshState?.baseline {
+            // The preservation fetch already validated this exact readback
+            // inventory before selection; no second device read is claimed.
+            return V3InstalledProfileObservation(source: .readback, mainMatch: .matched,
+                main: V3InstalledProfileObservation.Role(expiration: baseline.priorEffectiveExpiration,
+                            profileCount: baseline.priorUUIDs.count,
+                            distinctPayloads: baseline.priorUUIDs.count,
+                            teamMismatch: false),
+                extensions: [], extensionsObserved: false,
+                cachedExpiration: app.expirationDate, observedAt: now,
+                inventoryCount: baseline.priorUUIDs.count, unreadableCount: 0)
+        }
+        return .unavailable(cachedExpiration: app.expirationDate, observedAt: now)
+    }
+
     private struct ProfileSelection {
         let profiles: [ALTProvisioningProfile]
         let certificateSerial: String
@@ -332,12 +512,16 @@ final class RefreshAppOperation: BasePipelineOperation<InstallAppOperationContex
                                          selectionRejection: rejection, selectionEvidence: evidence)
     }
 
-    private func extensionProfileKey(_ ext: InstalledExtension, main: InstalledApp) throws -> String {
-        let originalParent = main.bundleIdentifier
-        guard ext.bundleIdentifier.hasPrefix(originalParent + ".") else {
-            throw selectionFailure(.extensionOutsideParent)
-        }
-        return context.targetBundleIdentifier + ext.bundleIdentifier.dropFirst(originalParent.count)
+    // The signed identity is the authority for an installed extension: it is
+    // what the device actually runs and what the renewed profile must cover.
+    // `InstalledExtension.bundleIdentifier` is cached install metadata and can
+    // itself be a resigned/rebased value (a resign or backup pipeline may stage
+    // the installed bundle as its target), so deriving the target key from it
+    // rejects an otherwise consistent installation. Rebase only the leading
+    // parent component to keep a suffix that repeats the parent intact.
+    private func installedExtensionKey(_ ext: InstalledExtension, main: InstalledApp) -> String? {
+        V3ExtensionIdentifier.rebase(ext.resignedBundleIdentifier,
+            from: main.resignedBundleIdentifier, to: context.targetBundleIdentifier)
     }
 
     // Legacy self installs may sign each extension with the host application-id
@@ -464,8 +648,8 @@ final class RefreshAppOperation: BasePipelineOperation<InstallAppOperationContex
         }
         var installedExtensions: [String: InstalledExtension] = [:]
         for ext in app.appExtensions {
-            let key = try extensionProfileKey(ext, main: app)
-            guard let signedID = targetSignedIDs[key], ext.resignedBundleIdentifier == signedID,
+            guard let key = installedExtensionKey(ext, main: app),
+                  let signedID = targetSignedIDs[key], ext.resignedBundleIdentifier == signedID,
                   installedExtensions.updateValue(ext, forKey: key) == nil else {
                 throw selectionFailure(.unexpectedProfileKeys, rejection: "installedExtensionMismatch", evidence: selectionEvidence(targetSignedIDs.count, app.appExtensions.count, "unexpectedInstalled"))
             }
@@ -539,9 +723,18 @@ final class RefreshAppOperation: BasePipelineOperation<InstallAppOperationContex
                   observed.profileStore == .matched, observed.renewal == .extended,
                   observed.certificate == "valid" else { return installedApp }
         }
-        installedApp.update(provisioningProfile: mainProfile)
+        // A fetched profile is an input, not proof that the profile store accepted
+        // it. Cached lifetime may advance only from the owned post-dispatch
+        // readback that matched these exact profiles. An unavailable or
+        // mismatched observation leaves the cached record untouched.
+        let verified = context.refreshVerification.map {
+            $0.installAcknowledged && $0.profileStore == .matched && $0.certificate == "valid"
+        } ?? false
+        if verified {
+            installedApp.update(provisioningProfile: mainProfile)
+        }
         
-        if let certStatus = self.context.targetCertStatus {
+        if let certStatus = self.context.targetCertStatus, verified {
             installedApp.certificateStatus = certStatus
         }
 
@@ -549,11 +742,13 @@ final class RefreshAppOperation: BasePipelineOperation<InstallAppOperationContex
         // extension uses. Leave its historical identity/lifetime untouched.
         if context.isPreservationRefresh { return installedApp }
         for installedExtension in installedApp.appExtensions {
-            let key = try extensionProfileKey(installedExtension, main: installedApp)
-            guard let provisioningProfile = profiles[key] ?? (context.useMainProfile ? mainProfile : nil) else {
+            guard let key = installedExtensionKey(installedExtension, main: installedApp),
+                  let provisioningProfile = profiles[key] ?? (context.useMainProfile ? mainProfile : nil) else {
                 throw OperationError.invalidParameters("An extension provisioning profile is missing.")
             }
-            installedExtension.update(provisioningProfile: provisioningProfile)
+            if verified {
+                installedExtension.update(provisioningProfile: provisioningProfile)
+            }
         }
         return installedApp
     }
@@ -1181,5 +1376,21 @@ struct V3PreservationRefreshState: Sendable {
         }
         return V3RefreshSelectionFailure(reason: reason, scope: .nonHost,
             preservationConflict: (error as? PreservedProfilePolicy.Failure)?.preservationConflict)
+    }
+}
+
+// Kept outside the shared failure declaration so consumers that extract only
+// V3RefreshSelectionFailure do not inherit the observation model.
+extension V3RefreshSelectionFailure {
+    // Prefer this overload whenever a pre-selection observation exists: it can
+    // only name installed readback as authoritative, never a fetched candidate
+    // or cached Core Data date.
+    static func selectionEvidence(expected: Int, actual: Int, identity: String,
+                                  cached: Date?, observed: V3InstalledProfileObservation?,
+                                  at: Date, certificate: String, preservation: String) -> String {
+        selectionEvidence(expected: expected, actual: actual, identity: identity,
+            cached: cached, authoritative: observed?.authoritativeExpiration,
+            source: observed?.source.rawValue ?? V3InstalledProfileObservation.Source.cachedOnly.rawValue,
+            at: at, certificate: certificate, preservation: preservation)
     }
 }

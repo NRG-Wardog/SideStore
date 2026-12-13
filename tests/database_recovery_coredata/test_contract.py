@@ -70,6 +70,17 @@ class RecoveryIntegration(unittest.TestCase):
         self.assertIn('root.appendingPathComponent(startupLockName)', self.engine)
         self.assertIn('container.persistentStoreDescriptions.first?.url', delete)
 
+    def test_cached_expiration_never_overrides_embedded_profile(self):
+        # The running binary's embedded profile is the installed-lifetime
+        # authority. Cached dates may inform the refresh date but must never
+        # restore an expiration the profile does not support.
+        source = (ROOT/'AltStore/Core/Model/DatabaseManager/DatabaseManager.swift').read_text()
+        reconcile = source.split('private func reconcileSelfFromSelfBinary(', 1)[1].split('fileprivate func receivedWillMigrateDatabaseNotification(', 1)[0]
+        self.assertIn('installedApp.expirationDate = provisioningProfile.expirationDate', reconcile)
+        startup = source.split('let cachedRefreshedDate = installedApp.refreshedDate', 1)[1].split('try V3DatabaseStartupObservedFailure.observing(.databaseSaveFailed)', 1)[0]
+        self.assertNotIn('installedApp.expirationDate = cachedExpirationDate', startup)
+        self.assertIn('installedApp.refreshedDate = cachedRefreshedDate', startup)
+
     def test_coredata_mode_is_target_derived_and_source_closure_is_complete(self):
         import importlib.util
         path = ROOT/'tests/database_recovery_coredata/run.py'

@@ -11,9 +11,10 @@ ROOT = Path(__file__).resolve().parents[2]
 RUNNER = ROOT / 'SideStore/Core/Operations/PipelineRunner.swift'
 
 def actual_injection_fragment(refresh):
-    # Preserve the actual pre-mutation baseline await and its ownership fence.
-    # The continuation consumes this value during post-install verification.
-    baseline = refresh[refresh.index('        var before = await self.readProfilesWithoutMutation()'):
+    # Preserve the actual pre-mutation baseline and its ownership fence. The
+    # standard path reuses the pre-selection read-only observation; the
+    # preservation path still performs its own bounded await.
+    baseline = refresh[refresh.index('        var before = self.observedBaselineProfiles'):
                        refresh.index('        self.setProgress(10)')]
     # Include the actual local dispatch state used by the typed pre-dispatch
     # catch. Do not synthesize a value or strip the production guard.
@@ -24,8 +25,15 @@ def actual_injection_fragment(refresh):
 
 def actual_selection_failure(refresh):
     # The catch and its finite facts use the production error type, not a stub.
-    return refresh[refresh.index('struct V3RefreshSelectionFailure:'):
-                   refresh.index('final class RefreshAppOperation:')]
+    # Match its own braces so later declarations are never pulled into the
+    # extracted runtime fixture.
+    start = refresh.index('struct V3RefreshSelectionFailure:')
+    end = refresh.index('{', start) + 1
+    depth = 1
+    while depth:
+        depth += (refresh[end] == '{') - (refresh[end] == '}')
+        end += 1
+    return refresh[start:end]
 
 def actual_verification_fields(refresh):
     # Use the actual finite enum cases, default fields and wire representation.
@@ -97,7 +105,7 @@ class ColdVPNReadinessTests(unittest.TestCase):
         execute = refresh.split('    private func validateFreshPreservationSnapshot(', 1)[0]
         self.assertEqual(execute.count('try refreshAdmission?()'), 3)
         fragment = actual_injection_fragment(refresh)
-        self.assertEqual(fragment.count('var before = await self.readProfilesWithoutMutation()'), 1)
+        self.assertEqual(fragment.count('before = await self.readProfilesWithoutMutation()'), 1)
         self.assertLess(fragment.index('var before ='), fragment.index('try refreshAdmission?()'))
         self.assertLess(fragment.index('try refreshAdmission?()'), fragment.index('turnOffDataIfNeeded()'))
         self.assertIn('before: before, after: after', fragment)

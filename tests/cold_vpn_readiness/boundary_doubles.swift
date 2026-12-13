@@ -71,6 +71,7 @@ final class InjectionHarness {
     let context = InjectionContext()
     var persisted = 0
     var reads = 0
+    var observedBaselineProfiles: [Profile]?
     var duringRead: () -> Void = {}
     func verificationNow() -> Date { Date() }
     func readProfilesWithoutMutation() async -> [Profile]? { reads += 1; duringRead(); return nil }
