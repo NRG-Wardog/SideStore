@@ -73,6 +73,24 @@ for (step, expected) in stepExpectations {
     executed += 1
 }
 
+// The shared mutation rule closes Retry on both sides of the install gate:
+// a dispatched change with an unproven outcome reconciles, a pre-dispatch or
+// settled one keeps its honest disposition.
+precondition(V3MutationReconciliationPolicy.requiresReadback(operation: "install",
+    stage: CombinedFailure.Stage.installation.rawValue, code: "failed", retryable: nil))
+precondition(V3MutationReconciliationPolicy.requiresReadback(operation: "refresh",
+    stage: CombinedFailure.Stage.refreshVerification.rawValue, code: "missingResult", retryable: nil))
+precondition(V3MutationReconciliationPolicy.requiresReadback(operation: "update",
+    stage: CombinedFailure.Stage.persistence.rawValue, code: "interrupted", retryable: true),
+    "an interruption after dispatch is never retried on a retryable guess")
+precondition(!V3MutationReconciliationPolicy.requiresReadback(operation: "install",
+    stage: CombinedFailure.Stage.signing.rawValue, code: "failed", retryable: nil),
+    "a pre-dispatch failure is not a mutation risk")
+precondition(!V3MutationReconciliationPolicy.requiresReadback(operation: "install",
+    stage: CombinedFailure.Stage.installation.rawValue, code: "failed", retryable: false),
+    "a proven non-retryable failure is settled evidence")
+executed += 1
+
 // Pre-mutation boundaries decide retry from their own evidence only.
 for boundary in [V3InstallFailureBoundary.packaging, .provisioning, .signing, .transport] {
     let evidence = V3InstallMutationEvidence(

@@ -33,11 +33,12 @@ def declaration(source, signature):
 def fixture_source():
     app = APP.read_text()
     direct = declaration(app, 'enum V3DirectInstallEvidencePolicy {')
+    mutation = declaration(app, 'enum V3MutationReconciliationPolicy {')
     fetch = (ROOT / 'SideStore/Core/Operations/PipelineOperations/FetchProvisioningProfilesOperation.swift').read_text()
     rebase = declaration(fetch, 'enum V3ExtensionIdentifier {')
     doubles = (HERE / 'install_diagnostics_doubles.swift').read_text()
     cases = (HERE / 'install_evidence_cases.swift').read_text()
-    return '\n'.join([doubles, direct, BOUNDARY.read_text(), rebase, cases])
+    return '\n'.join([doubles, direct, mutation, BOUNDARY.read_text(), rebase, cases])
 
 
 class InstallDiagnosticContract(unittest.TestCase):
@@ -77,8 +78,15 @@ class InstallDiagnosticContract(unittest.TestCase):
     def test_retry_policy_matches_the_mirrored_host_contract(self):
         app = APP.read_text()
         retry = declaration(app, '    var retryDisposition: V3RetryDisposition {')
-        self.assertIn('if ["install", "update", "installURL", "installSharedIPA"].contains(operation), retryable == nil', retry)
+        self.assertIn('if requiresReconciliation { return .blocked }', retry)
         self.assertIn('return .blocked', retry)
+        details = declaration(app, 'struct V3OperationFailureDetails {')
+        self.assertIn('V3MutationReconciliationPolicy.requiresReadback', details)
+        policy = declaration(app, 'enum V3MutationReconciliationPolicy {')
+        for operation in ('"install"', '"update"', '"installURL"', '"installSharedIPA"', '"refresh"'):
+            self.assertIn(operation, policy)
+        for stage in ('.installation', '.refreshVerification', '.persistence'):
+            self.assertIn('CombinedFailure.Stage' + stage + '.rawValue', policy)
         # An acknowledged but unverified install cannot be presented as renewed.
         policy = declaration(app, 'enum V3DirectInstallEvidencePolicy {')
         self.assertIn('acknowledged && store == "matched" && renewal == "extended" && certificate == "valid"', policy)
