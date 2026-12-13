@@ -16186,9 +16186,14 @@ public struct CombinedFailure: Error, LocalizedError {
     public static let preservationPortalIdentityKinds: Set<String> = ["invalidHTTPResponse", "httpFailure", "missingStatus", "unsuccessfulStatus", "missingList", "nullList", "malformedList", "malformedRecord", "conflictingRecord", "requestUnavailable", "emptyList", "noExactMatch", "ambiguousMatch", "caseOnlyMatch"]
     // One finite token per unexpectedProfileKeys rejection site.
     public static let selectionRejectionKinds: Set<String> = [
-        "duplicateTargetExtensionKey", "installedExtensionMismatch", "missingTargetExtension",
-        "duplicateExtensionProfile", "profileInventoryMismatch"]
-    public static let profileSelectionEvidencePattern = "^ps1\\|expected=\\d{1,4}\\|actual=\\d{1,4}\\|missing=\\d{1,4}\\|unexpected=\\d{1,4}\\|identity=(matched|missingTarget|unexpectedInstalled|duplicateTarget|duplicateProfile|inventoryMismatch)\\|cached=(\\d{4}-\\d\\d-\\d\\dT\\d\\d:\\d\\d:\\d\\dZ|unavailable)\\|authoritative=(\\d{4}-\\d\\d-\\d\\dT\\d\\d:\\d\\d:\\d\\dZ|unavailable)\\|source=(cachedOnly|readback|mixed)\\|at=\\d{4}-\\d\\d-\\d\\dT\\d\\d:\\d\\d:\\d\\dZ\\|certificate=(valid|expired|unknown)\\|preservation=(preserved|notAuthorized|notApplicable|unknown)$"
+        "duplicateTargetExtensionKey", "installedExtensionMismatch",
+        "installedExtensionKeyMissing", "installedExtensionSignedIDMismatch", "installedExtensionDuplicate",
+        "missingTargetExtension", "duplicateExtensionProfile", "profileInventoryMismatch"]
+    // Strict bounded wire for the identity-set comparison. Counts are numeric
+    // and the only text is a finite category; no bundle identifier or key ever
+    // appears. The parser additionally enforces expected = matched + missing
+    // and actual = matched + unexpected + duplicated.
+    public static let profileSelectionEvidencePattern = "^ps1\\|expected=\\d{1,4}\\|actual=\\d{1,4}\\|matched=\\d{1,4}\\|missing=\\d{1,4}\\|unexpected=\\d{1,4}\\|duplicated=\\d{1,4}\\|identity=(matched|missingTarget|unexpectedInstalled|duplicateTarget|duplicateProfile|inventoryMismatch)\\|cached=(\\d{4}-\\d\\d-\\d\\dT\\d\\d:\\d\\d:\\d\\dZ|unavailable)\\|authoritative=(\\d{4}-\\d\\d-\\d\\dT\\d\\d:\\d\\d:\\d\\dZ|unavailable)\\|source=(cachedOnly|readback|mixed)\\|at=\\d{4}-\\d\\d-\\d\\dT\\d\\d:\\d\\d:\\d\\dZ\\|certificate=(valid|expired|unknown)\\|preservation=(preserved|notAuthorized|notApplicable|unknown)$"
     public static func validProfileSelectionEvidence(_ value: String) -> Bool {
         value.utf8.count <= 320 && value.range(of: profileSelectionEvidencePattern, options: .regularExpression) != nil
     }
@@ -16359,7 +16364,10 @@ public struct CombinedFailure: Error, LocalizedError {
                     Self.selectionRejectionKinds.contains(text) else { return nil }
             case "profile_selection_evidence":
                 guard fields["local_precondition"] == "unexpectedProfileKeys",
-                    Self.validProfileSelectionEvidence(text) else { return nil }
+                    Self.validProfileSelectionEvidence(text),
+                    let parsed = V3ProfileSelectionEvidence(text),
+                    let rejection = fields["profile_selection_rejection"],
+                    parsed.isConsistent(withRejection: rejection) else { return nil }
             case "refresh_failure_kind":
                 guard ["invalidParameters", "invalidOperationContext", "notAuthenticated", "unknownResult",
                     "missingAppBundle", "missingProvisioningProfile", "certificateExpired", "certificateRevoked",
@@ -16583,6 +16591,12 @@ public struct CombinedFailure: Error, LocalizedError {
                 return "Two extensions of this app resolve to the same profile identity. No installation was started."
             case "installedExtensionMismatch":
                 return "An installed extension does not match the extension identity being refreshed. No installation was started."
+            case "installedExtensionKeyMissing":
+                return "An installed extension has no matching target extension key. No installation was started."
+            case "installedExtensionSignedIDMismatch":
+                return "An installed extension's signed identity does not match the extension being refreshed. No installation was started."
+            case "installedExtensionDuplicate":
+                return "More than one installed extension resolves to the same extension key. No installation was started."
             case "missingTargetExtension":
                 return "An extension profile refers to an extension that is no longer part of the app. No installation was started."
             case "duplicateExtensionProfile":
