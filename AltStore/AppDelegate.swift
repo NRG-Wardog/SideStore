@@ -15788,6 +15788,152 @@ public enum V3ProfileSelectionInvariant: String, CaseIterable {
     }
 }
 
+public struct V3ProfileSelectionEvidence: Equatable {
+    public enum Identity: String {
+        case matched, missingTarget, unexpectedInstalled, duplicateTarget, duplicateProfile, inventoryMismatch
+    }
+    public enum Source: String {
+        case cachedOnly, readback, mixed
+    }
+    public enum Certificate: String {
+        case valid, expired, unknown
+    }
+    public enum Preservation: String {
+        case preserved, notAuthorized, notApplicable, unknown
+    }
+
+    public static let fieldOrder = ["expected", "actual", "matched", "missing", "unexpected", "duplicated", "identity",
+                                    "cached", "authoritative", "source", "at", "certificate", "preservation"]
+
+    public let expected: Int
+    public let actual: Int
+    public let matched: Int
+    public let missing: Int
+    public let unexpected: Int
+    public let duplicated: Int
+    public let identity: Identity
+    public let cached: Date?
+    public let authoritative: Date?
+    public let source: Source
+    public let observedAt: Date
+    public let certificate: Certificate
+    public let preservation: Preservation
+
+    public init?(_ value: String) {
+        guard value.utf8.count <= 320 else { return nil }
+        let parts = value.components(separatedBy: "|")
+        guard parts.count == Self.fieldOrder.count + 1, parts.first == "ps1" else { return nil }
+        var values: [String: String] = [:]
+        for (index, field) in parts.dropFirst().enumerated() {
+            guard field == field.trimmingCharacters(in: .whitespaces),
+                  let separator = field.firstIndex(of: "="),
+                  String(field[..<separator]) == Self.fieldOrder[index] else { return nil }
+            let raw = String(field[field.index(after: separator)...])
+            guard values[Self.fieldOrder[index]] == nil else { return nil }
+            values[Self.fieldOrder[index]] = raw
+        }
+        guard let expected = Self.count(values["expected"]),
+              let actual = Self.count(values["actual"]),
+              let matched = Self.count(values["matched"]),
+              let missing = Self.count(values["missing"]),
+              let unexpected = Self.count(values["unexpected"]),
+              let duplicated = Self.count(values["duplicated"]),
+              // Genuine set arithmetic, not a net count difference. `expected`
+              // is the expected key set, `actual` is the installed entry
+              // multiset, `matched` is the intersection, `missing` and
+              // `unexpected` are the two set differences, and `duplicated`
+              // counts repeated actual entries. Equal expected/actual counts
+              // therefore do not force missing/unexpected to zero.
+              expected == matched + missing,
+              actual == matched + unexpected + duplicated,
+              matched <= expected, matched <= actual,
+              let identity = values["identity"].flatMap(Identity.init),
+              let source = values["source"].flatMap(Source.init),
+              let certificate = values["certificate"].flatMap(Certificate.init),
+              let preservation = values["preservation"].flatMap(Preservation.init),
+              let observedAt = Self.date(values["at"]),
+              let cached = Self.optionalDate(values["cached"]),
+              let authoritative = Self.optionalDate(values["authoritative"]),
+              Self.sourceIsConsistent(source, cached: cached, authoritative: authoritative) else { return nil }
+        self.expected = expected
+        self.actual = actual
+        self.matched = matched
+        self.missing = missing
+        self.unexpected = unexpected
+        self.duplicated = duplicated
+        self.identity = identity
+        self.cached = cached
+        self.authoritative = authoritative
+        self.source = source
+        self.observedAt = observedAt
+        self.certificate = certificate
+        self.preservation = preservation
+    }
+
+    /// The identity token must describe the named invariant, and the set
+    /// comparison must support the named installed-extension condition.
+    /// Evidence that disagrees is not proof for that rejection and is dropped.
+    public func isConsistent(withRejection rejection: String?) -> Bool {
+        guard let rejection else { return identity == .matched }
+        guard let invariant = V3ProfileSelectionInvariant(rawValue: rejection) else { return false }
+        switch invariant {
+        case .installedExtensionKeyMissing:
+            guard missing > 0 else { return false }
+        case .installedExtensionSignedIDMismatch:
+            guard matched > 0 else { return false }
+        case .installedExtensionDuplicate:
+            guard matched > 0, duplicated > 0 else { return false }
+        default:
+            break
+        }
+        return identity == invariant.identity
+    }
+
+    /// A matched identity is only meaningful when the two sets are equal and
+    /// no actual entry is repeated.
+    public var isPlausibleMatch: Bool {
+        identity != .matched || (missing == 0 && unexpected == 0 && duplicated == 0 && expected == actual)
+    }
+
+    private static let datePattern = "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}Z$"
+
+    private static func dateFormatter() -> DateFormatter {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.calendar = Calendar(identifier: .gregorian)
+        formatter.timeZone = TimeZone(secondsFromGMT: 0)
+        formatter.dateFormat = "yyyy-MM-dd'T'HH:mm:ss'Z'"
+        return formatter
+    }
+
+    private static func date(_ raw: String?) -> Date? {
+        guard let raw, raw.range(of: datePattern, options: .regularExpression) != nil else { return nil }
+        let formatter = dateFormatter()
+        guard let date = formatter.date(from: raw), formatter.string(from: date) == raw else { return nil }
+        return date
+    }
+
+    private static func optionalDate(_ raw: String?) -> Date?? {
+        guard let raw else { return nil }
+        if raw == "unavailable" { return .some(nil) }
+        return date(raw).map { .some($0) }
+    }
+
+    private static func count(_ raw: String?) -> Int? {
+        guard let raw, (1...4).contains(raw.count), raw.allSatisfy({ $0.isASCII && $0.isNumber }),
+              let value = Int(raw), (0...1024).contains(value), String(value) == raw else { return nil }
+        return value
+    }
+
+    private static func sourceIsConsistent(_ source: Source, cached: Date?, authoritative: Date?) -> Bool {
+        switch source {
+        case .cachedOnly: return cached != nil && authoritative == nil
+        case .readback: return cached == nil && authoritative != nil
+        case .mixed: return cached != nil && authoritative != nil
+        }
+    }
+}
+
 public struct CombinedFailure: Error, LocalizedError {
     public struct LaunchContext: Equatable {
         public static let bridgeErrorDomain = "io.sidestore.LiveContainer.ExtensionLaunch"
