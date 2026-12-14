@@ -12,6 +12,7 @@ class Contract(unittest.TestCase):
    out=Path(directory);generator.generate(out);text=(out/'Integration.swift').read_text()
    self.assertIn((ROOT/'SideStore/Core/Operations/PipelineOperations/PreservedProfileDecoder.swift').read_text(),text)
    for name in ['enum PreservedProfilePolicy {','struct HistoricalConstraintSnapshot:','struct V3PreservationRefreshState:',
+                'enum V3ExtensionIdentifier {',
                 'private func fetchPreservingInstalledAuthorization()','func installPreservationProvisioningProfile(',
                 'private func isRetriableRemotePairingError(']:self.assertEqual(text.count(name),1)
    self.assertIn('enum ProfileCMSVerifier {',text)
