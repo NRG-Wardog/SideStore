@@ -35,6 +35,18 @@ def actual_selection_failure(refresh):
         end += 1
     return refresh[start:end]
 
+def actual_post_dispatch_failure(refresh):
+    # The preservation guard throws the production post-dispatch error type.
+    # Match its own braces so later declarations are never pulled into the
+    # extracted runtime fixture.
+    start = refresh.index('enum V3PreservationPostDispatchFailure:')
+    end = refresh.index('{', start) + 1
+    depth = 1
+    while depth:
+        depth += (refresh[end] == '{') - (refresh[end] == '}')
+        end += 1
+    return refresh[start:end]
+
 def actual_verification_fields(refresh):
     # Use the actual finite enum cases, default fields and wire representation.
     # Only the evaluator is replaced with an inert non-preservation double.
@@ -181,6 +193,7 @@ final class V3RefreshReadinessLifetime:''' + production
         refresh = (ROOT / 'SideStore/Core/Operations/PipelineOperations/RefreshAppOperation.swift').read_text()
         injection = actual_injection_fragment(refresh)
         source += '\n' + actual_selection_failure(refresh)
+        source += '\n' + actual_post_dispatch_failure(refresh)
         source += '\n' + actual_verification_fields(refresh)
         source += (ROOT / 'tests/cold_vpn_readiness/boundary_doubles.swift').read_text()
         source += '\nfunc extractedPhase(context: PhaseContext, downloadingApp: DownloadingApp, step: Int, appOperation: FakeOperation, refreshAdmission: (() throws -> Void)?) async throws {\n' + phase + '\n}\n'
