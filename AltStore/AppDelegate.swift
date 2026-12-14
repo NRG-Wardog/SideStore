@@ -15689,6 +15689,105 @@ public struct V3CMSSignerDiagnostic {
     }
 }
 
+public enum V3ProfileSelectionInvariant: String, CaseIterable {
+    case duplicateTargetExtensionKey
+    case installedExtensionMismatch
+    case installedExtensionKeyMissing
+    case installedExtensionSignedIDMismatch
+    case installedExtensionDuplicate
+    case missingTargetExtension
+    case duplicateExtensionProfile
+    case profileInventoryMismatch
+
+    public var identity: V3ProfileSelectionEvidence.Identity {
+        switch self {
+        case .duplicateTargetExtensionKey: return .duplicateTarget
+        case .installedExtensionMismatch, .installedExtensionKeyMissing,
+             .installedExtensionSignedIDMismatch, .installedExtensionDuplicate:
+            return .unexpectedInstalled
+        case .missingTargetExtension: return .missingTarget
+        case .duplicateExtensionProfile: return .duplicateProfile
+        case .profileInventoryMismatch: return .inventoryMismatch
+        }
+    }
+
+    /// What the bounded `expected` count means at this throw site.
+    public var expectedMeaning: String {
+        switch self {
+        case .duplicateTargetExtensionKey: return "target extensions in the bundle"
+        case .installedExtensionMismatch: return "target extension identities"
+        case .installedExtensionKeyMissing: return "target extension keys"
+        case .installedExtensionSignedIDMismatch: return "target extension identities"
+        case .installedExtensionDuplicate: return "target extension keys"
+        case .missingTargetExtension: return "target extension keys"
+        case .duplicateExtensionProfile: return "target extension keys"
+        case .profileInventoryMismatch: return "allowed profile keys"
+        }
+    }
+
+    /// What the bounded `actual` count means at this throw site.
+    public var actualMeaning: String {
+        switch self {
+        case .duplicateTargetExtensionKey: return "unique target keys accepted so far"
+        case .installedExtensionMismatch: return "installed extensions"
+        case .installedExtensionKeyMissing: return "installed extension keys"
+        case .installedExtensionSignedIDMismatch: return "installed extension identities"
+        case .installedExtensionDuplicate: return "installed extension entries"
+        case .missingTargetExtension: return "target signed identities"
+        case .duplicateExtensionProfile: return "allowed keys accepted so far"
+        case .profileInventoryMismatch: return "supplied profiles"
+        }
+    }
+
+    /// Whether the two set sizes alone identify this site. At the inventory
+    /// site `allowedKeys` is always a subset of the supplied keys, so an
+    /// inventory mismatch always shows extra supplied profiles. The other
+    /// sites can fail while both sets are the same size (an identity predicate)
+    /// or with a repeated entry, so their sizes are not proof.
+    public var countDeltaIsSufficient: Bool {
+        switch self {
+        case .duplicateTargetExtensionKey, .profileInventoryMismatch: return true
+        case .installedExtensionMismatch, .installedExtensionKeyMissing,
+             .installedExtensionSignedIDMismatch, .installedExtensionDuplicate,
+             .missingTargetExtension, .duplicateExtensionProfile: return false
+        }
+    }
+
+    /// `missingTargetExtension` is guarded by a dictionary lookup that every
+    /// key in the loop was inserted into immediately before, and
+    /// `duplicateExtensionProfile` inserts keys that are already unique and can
+    /// never equal the main key. Both remain fail-closed guards, but the current
+    /// construction cannot throw them.
+    public var isReachable: Bool {
+        self != .missingTargetExtension && self != .duplicateExtensionProfile
+    }
+
+    /// Fixed explanation for the SSA surface. The guards run before any
+    /// installation mutation, so every message says that no install started.
+    public var explanation: String {
+        let detail: String
+        switch self {
+        case .duplicateTargetExtensionKey:
+            detail = "Two extensions of this app resolve to the same profile identity."
+        case .installedExtensionMismatch:
+            detail = "An installed extension does not match the extension identity being refreshed."
+        case .installedExtensionKeyMissing:
+            detail = "An installed extension has no matching target extension key."
+        case .installedExtensionSignedIDMismatch:
+            detail = "An installed extension's signed identity does not match the extension being refreshed."
+        case .installedExtensionDuplicate:
+            detail = "More than one installed extension resolves to the same extension key."
+        case .missingTargetExtension:
+            detail = "An extension profile refers to an extension that is no longer part of the app."
+        case .duplicateExtensionProfile:
+            detail = "More than one profile was supplied for the same extension identity."
+        case .profileInventoryMismatch:
+            detail = "The supplied profiles do not match the app and extension identities being refreshed."
+        }
+        return detail + " No installation was started."
+    }
+}
+
 public struct CombinedFailure: Error, LocalizedError {
     public struct LaunchContext: Equatable {
         public static let bridgeErrorDomain = "io.sidestore.LiveContainer.ExtensionLaunch"
