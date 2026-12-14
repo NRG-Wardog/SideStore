@@ -182,6 +182,8 @@ final class V3RefreshReadinessLifetime:''' + production
         injection = actual_injection_fragment(refresh)
         source += '\n' + actual_selection_failure(refresh)
         source += '\n' + actual_verification_fields(refresh)
+        post_dispatch = refresh.split('enum V3PreservationPostDispatchFailure:', 1)[1].split('final class RefreshAppOperation:', 1)[0]
+        source += '\n' + 'enum V3PreservationPostDispatchFailure:' + post_dispatch
         source += (ROOT / 'tests/cold_vpn_readiness/boundary_doubles.swift').read_text()
         source += '\nfunc extractedPhase(context: PhaseContext, downloadingApp: DownloadingApp, step: Int, appOperation: FakeOperation, refreshAdmission: (() throws -> Void)?) async throws {\n' + phase + '\n}\n'
         source += '\nfunc extractedNative(transportCore: NativeCore, checkReadinessOwnership: () throws -> Void) async throws {\nlet group = NativeObservationGroup(); let transportObservationConfiguration = V3TransportObservationConfiguration.capture()\n' + native + '\n}\n'
