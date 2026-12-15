@@ -49,6 +49,22 @@ struct DeveloperServicesView: View {
                     }
                 }
 
+                if let capacity = viewModel.capacity {
+                    Section(header: Text("App ID Capacity"),
+                            footer: Text("Available is an upper bound: expired or deleted App IDs may still occupy a slot, so fewer new App IDs may be accepted. Apple does not publish a paid-account App ID limit, so unknown is shown instead of a guess.")) {
+                        CapacityRow(label: "Account Type", value: capacity.accountType.displayName)
+                        CapacityRow(label: "App ID Limit", value: limitText(capacity))
+                        CapacityRow(label: "Registered App IDs",
+                                    value: registeredText(capacity))
+                        CapacityRow(label: "Available App IDs",
+                                    value: availabilityText(capacity.availability))
+                        CapacityRow(label: "Active Sideloaded Apps",
+                                    value: activeAppsText(capacity))
+                        CapacityRow(label: "Inventory",
+                                    value: authorityText(capacity))
+                    }
+                }
+
                 Section(header: Text("Developer Portal Services")) {
                     NavigationLink(destination: AppIDsListView(viewModel: viewModel, presentingViewController: presentingViewController)) {
                         HStack(spacing: 14) {
@@ -180,6 +196,80 @@ struct DeveloperServicesView: View {
             )
         }
         .developerServicesToast(viewModel: viewModel)
+    }
+}
+
+private struct CapacityRow: View {
+    let label: String
+    let value: String
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline) {
+            Text(label)
+            Spacer(minLength: 12)
+            Text(value)
+                .foregroundColor(.secondary)
+                .multilineTextAlignment(.trailing)
+        }
+    }
+}
+
+private extension AppIDCapacityAccountType {
+    var displayName: String {
+        switch self {
+        case .free: return "Free Developer Account"
+        case .individual: return "Individual Developer"
+        case .organization: return "Organization Developer"
+        case .unknown: return "Unknown"
+        }
+    }
+}
+
+private extension DeveloperServicesView {
+    func limitText(_ capacity: AppIDCapacitySummary) -> String {
+        guard let limit = capacity.applicableLimit else {
+            return "Not published by Apple"
+        }
+        return "\(limit) per 7-day window (free-account policy)"
+    }
+
+    func registeredText(_ capacity: AppIDCapacitySummary) -> String {
+        guard let registered = capacity.registeredAppIDs else { return "Unavailable" }
+        if let expired = capacity.expiredAppIDs, expired > 0 {
+            return "\(registered) (\(expired) expired)"
+        }
+        return "\(registered)"
+    }
+
+    func availabilityText(_ availability: AppIDCapacityAvailability) -> String {
+        switch availability {
+        case .exact(let value): return "\(value)"
+        case .upperBound(let value): return "Up to \(value)"
+        case .unknown: return "Unknown"
+        }
+    }
+
+    func activeAppsText(_ capacity: AppIDCapacitySummary) -> String {
+        let usage = capacity.activeAppUsage.map(String.init) ?? "Unknown"
+        guard let limit = capacity.activeAppLimit else {
+            return "\(usage) active (no limit reported)"
+        }
+        return "\(usage) of \(limit)"
+    }
+
+    func authorityText(_ capacity: AppIDCapacitySummary) -> String {
+        let state: String
+        switch capacity.authority(at: Date()) {
+        case .authoritative: state = "Authoritative"
+        case .cached: state = "Cached"
+        case .stale: state = "Stale"
+        case .unavailable: state = "Unavailable"
+        }
+        guard let observedAt = capacity.observedAt else { return state }
+        let formatter = DateFormatter()
+        formatter.dateStyle = .none
+        formatter.timeStyle = .short
+        return "\(state) · synced \(formatter.string(from: observedAt))"
     }
 }
 

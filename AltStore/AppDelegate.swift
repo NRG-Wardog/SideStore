@@ -5057,8 +5057,13 @@ enum V3MutationReconciliationPolicy {
     /// A plain non-retryable failure without one of those lifecycle codes is
     /// settled evidence and needs no readback.
     static func requiresReadback(operation: String, stage: String,
-                                 code: String, retryable: Bool?) -> Bool {
+                                 code: String, retryable: Bool?,
+                                 installEvidence: V3InstallEvidence? = nil) -> Bool {
         guard isMutation(operation) else { return false }
+        // V3_INSTALL_EVIDENCE_WIRE_V1: the owned install record decides when it
+        // is present. A proven pre-dispatch failure needs no device readback;
+        // every other state (blocked or unknown) stays fail-closed.
+        if let installEvidence { return installEvidence.retry != .notRequired }
         // A command-stage timeout or interruption can also be a lost dispatch
         // reply: the request left the host but no session was bound.
         let postDispatch = postDispatchStages.contains(stage) ||
@@ -5136,6 +5141,9 @@ struct V3OperationFailureDetails {
     // A finite readiness observation (LocalDevVPN / transport / peer), kept so
     // the UI can offer the right prerequisite action instead of a generic retry.
     let readinessKind: String?
+    // V3_INSTALL_EVIDENCE_WIRE_V1: bounded install boundary and mutation
+    // lifecycle, decoded from the service reply.
+    let installContext: V3InstallEvidence?
 
     init(_ failure: CombinedFailure) {
         operation = failure.operation
@@ -5152,11 +5160,12 @@ struct V3OperationFailureDetails {
         technical = failure.technicalDetails
         readinessKind = failure.sourceStep == .refreshReadiness
             ? failure.signingContext["refresh_failure_kind"] : nil
+        installContext = failure.installContext
     }
 
     var requiresReconciliation: Bool {
         V3MutationReconciliationPolicy.requiresReadback(operation: operation, stage: stage,
-            code: code, retryable: retryable)
+            code: code, retryable: retryable, installEvidence: installContext)
     }
 
     var retryDisposition: V3RetryDisposition {
@@ -5165,10 +5174,21 @@ struct V3OperationFailureDetails {
            safeCause == CombinedFailure.SafeCause.responseTooLarge.rawValue {
             return .blocked
         }
+        // An install record that cannot prove a pre-dispatch failure never
+        // reopens Retry, even when the legacy retryable field is absent.
+        if let installContext, installContext.retry != .notRequired { return .blocked }
         if retryable == false { return .blocked }
         // A dispatched mutation whose outcome is not proven must reconcile
         // against authoritative state before any retry.
         if requiresReconciliation { return .blocked }
+        if let installContext {
+            switch installContext.recovery {
+            case .checkConnection, .rebuildPackage, .reviewProvisioning, .reviewSigning:
+                return .prerequisite
+            case .reconcileDevice: return .blocked
+            case .reloadStatus: return .unknown
+            }
+        }
         // A readiness failure stopped before any mutation; the prerequisite must
         // be fixed first, and retrying blindly cannot help.
         if readinessKind != nil { return .prerequisite }
@@ -5218,6 +5238,9 @@ struct V3OperationFailureDetails {
         if sourceStep == CombinedFailure.SourceStep.certificateValidation.rawValue ||
            safeCause == CombinedFailure.SafeCause.certificateUnavailable.rawValue {
             return "certificates"
+        }
+        if let installContext, let destination = installContext.recovery.destination {
+            return destination
         }
         if readinessKind != nil { return "connection" }
         return nil
@@ -11089,7 +11112,7 @@ final class V3SideStoreService: NSObject {
         case "devDevices":
             return try await accountScopedRead("devices") { try await V3BackendCommands.developerDevices() }
         case "devAppIDs":
-            return try await accountScopedRead("appIDs") { try await V3BackendCommands.developerAppIDs() }
+            return try await accountScopedReadEnvelope { try await V3BackendCommands.developerAppIDInventory() }
         case "devGroups":
             return try await accountScopedRead("groups") { try await V3BackendCommands.developerGroups() }
         case "devProfiles":
@@ -11353,6 +11376,26 @@ final class V3SideStoreService: NSObject {
             throw V3SideStoreServiceError.authRequired
         }
         return [key: value, "identityStamp": capturedStamp, "identityStable": true]
+    }
+
+    // Same identity binding as accountScopedRead, for replies that carry more
+    // than one named value (inventory plus its derived capacity).
+    private func accountScopedReadEnvelope(
+        fetch: () async throws -> [String: Any]) async throws -> [String: Any] {
+        let auth = AuthManager.shared
+        guard auth.v3IdentityIsStable,
+              !V3HeadlessRuntime.shared.auth.hasActiveSession else {
+            throw V3SideStoreServiceError.authRequired
+        }
+        let capturedStamp = auth.v3IdentityStamp
+        var value = try await V3RemoteRequestLeases.withAuthorizedRoute { try await fetch() }
+        guard auth.v3IdentityIsStable, auth.v3IdentityStamp == capturedStamp,
+              !V3HeadlessRuntime.shared.auth.hasActiveSession else {
+            throw V3SideStoreServiceError.authRequired
+        }
+        value["identityStamp"] = capturedStamp
+        value["identityStable"] = true
+        return value
     }
 
     private func snapshot() throws -> [String: Any] {
@@ -13953,7 +13996,8 @@ final class V3OperationCenter {
                 mutationRegistry.finish(id)
                 return terminalReply(id: id)
             }
-            var failure = terminalFailure(id: id, kind: kind, error: error)
+            var failure = terminalFailure(id: id, kind: kind, error: error,
+                                          pipelineStarted: false)
             failure["failedToStart"] = true
             finish(id: id, response: failure)
             mutationRegistry.finish(id)
@@ -14253,7 +14297,8 @@ final class V3OperationCenter {
         poll(id: id) ?? ["session": id, "state": "failed", "backendSettled": true]
     }
 
-    private func terminalFailure(id: String, kind: String, error: Error) -> [String: Any] {
+    private func terminalFailure(id: String, kind: String, error: Error,
+                                 pipelineStarted: Bool = true) -> [String: Any] {
         if let required = error as? V3RequiresSourceError {
             var reply: [String: Any] = ["state": "requiresSource", "sourceID": required.sourceID,
                 "sourceName": required.sourceName]
@@ -14281,8 +14326,14 @@ final class V3OperationCenter {
             // Admission without evidence is fail-closed, and a dispatched or
             // acknowledged mutation is never offered as a blind retry.
             let verification = sessions[id]?.group?.verificationSnapshot().values.first
-            let observedBoundary = V3InstallFailureBoundary.forPhase(sessions[id]?.phase.phase ?? .working)
-            let evidence = V3InstallMutationEvidence(verification: verification, boundary: observedBoundary)
+            var observedBoundary = V3InstallFailureBoundary.forPhase(sessions[id]?.phase.phase ?? .working)
+            // A preparation failure that never created the pipeline context is
+            // still a real install sub-stage when its typed error names one.
+            if !pipelineStarted, observedBoundary == nil, error is CombinedIPAFileError {
+                observedBoundary = .packaging
+            }
+            let evidence = V3InstallMutationEvidence(verification: verification,
+                boundary: observedBoundary, pipelineStarted: pipelineStarted)
             failure = failure.applyingInstallEvidence(
                 boundary: evidence.resolvedBoundary(observed: observedBoundary), evidence: evidence)
         }
@@ -15029,6 +15080,60 @@ enum V3BackendCommands {
     static func developerAppIDs() async throws -> [[String: Any]] {
         _ = try await AuthManager.shared.getAuthenticatedSession()
         return try await DeveloperPortalProxy.shared.fetchAppIDs().map(developerAppIDRow)
+    }
+
+    // Every number below is either an observed portal count or the documented
+    // free-account policy. Paid/unknown limits and reserved identifiers stay
+    // unknown instead of being filled with a plausible number.
+    static func developerAppIDCapacity(team: ALTTeam, appIDs: [ALTAppID], now: Date = Date()) -> [String: Any] {
+        let accountType = AppIDCapacityAccountType(portalType: "\(team.type)")
+        let applicableLimit = AppIDCapacityPolicy.applicableLimit(for: accountType)
+        let context = DatabaseManager.shared.viewContext
+        let activeApps = InstalledApp.fetch(InstalledApp.activeAppsFetchRequest(), in: context)
+            .filter { $0.team?.identifier == team.identifier && ($0.team?.type ?? .unknown) == .free }
+        let activeUsage = activeApps.map { $0.requiredActiveSlots }.reduce(0, +)
+        let activeLimit: Int? = team.type == .free ? UserDefaults.standard.activeAppsLimit : nil
+        let expired = appIDs.filter {
+            guard let date = $0.expirationDate else { return false }
+            return date.timeIntervalSince1970.isFinite && date <= now
+        }.count
+        let availability = AppIDCapacityPolicy.availability(registeredCount: appIDs.count,
+            expiredCount: expired, applicableLimit: applicableLimit)
+
+        var capacity: [String: Any] = [
+            "accountType": accountType.rawValue,
+            "teamIdentifier": team.identifier,
+            "teamType": "\(team.type)",
+            "limitBasis": AppIDCapacityPolicy.limitBasis(for: accountType).rawValue,
+            "registeredAppIDs": appIDs.count,
+            "expiredAppIDs": expired,
+            "activeAppUsage": activeUsage,
+            "activeAppLimitIncludesExtensions": UserDefaults.standard.activeAppLimitIncludesExtensions,
+            "observedAt": now,
+            "authority": AppIDCapacityAuthority.authoritative.rawValue
+        ]
+        if let applicableLimit { capacity["applicableLimit"] = applicableLimit }
+        if let activeLimit { capacity["activeAppLimit"] = activeLimit }
+        switch availability {
+        case .exact(let value):
+            capacity["availabilityKind"] = "exact"
+            capacity["availableAppIDs"] = value
+        case .upperBound(let value):
+            capacity["availabilityKind"] = "upperBound"
+            capacity["availableAppIDs"] = value
+        case .unknown(let reason):
+            capacity["availabilityKind"] = "unknown"
+            capacity["unknownReason"] = reason.rawValue
+        }
+        return capacity
+    }
+
+    static func developerAppIDInventory() async throws -> [String: Any] {
+        _ = try await AuthManager.shared.getAuthenticatedSession()
+        let team = try await AuthManager.shared.getAuthenticatedTeam()
+        let appIDs = try await DeveloperPortalProxy.shared.fetchAppIDs(team: team)
+        return ["appIDs": appIDs.map(developerAppIDRow),
+                "capacity": developerAppIDCapacity(team: team, appIDs: appIDs)]
     }
 
     static func developerGroups() async throws -> [[String: Any]] {
@@ -16317,10 +16422,15 @@ public struct CombinedFailure: Error, LocalizedError {
     // Host-only extension startup details. This is intentionally omitted from
     // the service wire envelope and appended only to copied technical details.
     public let launchContext: LaunchContext?
+    // V3_INSTALL_EVIDENCE_WIRE_V1: bounded install boundary and mutation
+    // lifecycle evidence. It crosses the service boundary as finite tokens so
+    // the host can distinguish a pre-dispatch failure from an uncertain
+    // post-dispatch outcome without inventing a cause.
+    public let installContext: V3InstallEvidence?
     public init(operation: String, stage: Stage, code: Code = .failed, id: String,
                 underlying: Error? = nil, retryable: Bool? = nil, safeCause: SafeCause? = nil,
                 sourceStep: SourceStep? = nil, signingContext: [String: String] = [:],
-                launchContext: LaunchContext? = nil) {
+                launchContext: LaunchContext? = nil, installContext: V3InstallEvidence? = nil) {
         let normalized = ["snapshot": "status", "refreshApp": "refresh", "refreshAdmissionBegin": "refresh", "refreshAdmissionEnd": "refresh", "installURL": "install", "installSharedIPA": "install",
                           "addSource": "source", "removeSource": "source", "refreshSources": "source", "syncAppIDs": "signIn",
                           "authBegin": "signIn", "authPoll": "signIn", "authRespond": "signIn", "authCancel": "signIn",
@@ -16380,6 +16490,7 @@ public struct CombinedFailure: Error, LocalizedError {
         self.retryable = retryable ?? self.safeCause?.inferredRetryable
         let launchStages: Set<Stage> = [.extensionDiscovery, .extensionLaunch, .xpcConnection, .serviceReadiness]
         self.launchContext = normalized == "connect" && launchStages.contains(stage) ? launchContext : nil
+        self.installContext = installContext
     }
     private static let operations: Set<String> = ["connect", "status", "command", "recovery", "refresh", "install", "update", "signIn", "signOut", "catalog", "source", "sign", "activate", "deactivate", "delete", "remove", "backup", "restore", "jit", "pairingImportData", "pairingUsePlaced", "anisetteList", "anisetteReset", "anisetteSync"]
     private static let domains: Set<String> = ["none", "NSCocoaErrorDomain", "NSPOSIXErrorDomain", "NSURLErrorDomain", "NSOSStatusErrorDomain", "ALTServerErrorDomain", "ALTAppleAPIErrorDomain", "ALTErrorDomain", "MinimuxerError", "DeviceGatewayError", "IdeviceGatewayError", "InstallationProxyErrorDomain", "com.apple.installd", "com.apple.mobile.installation_proxy", "V3IPAFileErrorDomain", "Foundation", "CoreData", "CoreFoundation", "IOKit", "Security", "CFNetwork", "kCFErrorDomainCFNetwork", "HTTPStatus", "io.sidestore.SideStore.DecodingError", "io.sidestore.LiveContainer.ExtensionLaunch", "com.SideStore.Keychain", "LiveContainerRefresh.Configuration", "SideSign.ServerError", "SideSign.DeveloperPortalError"]
@@ -17033,6 +17144,22 @@ public struct CombinedFailure: Error, LocalizedError {
             case .directRecoveryPhaseNotEligible: return "The recovery record is not in a state that accepts this confirmation."
             }
         }
+        if let installContext {
+            switch installContext.recovery {
+            case .rebuildPackage:
+                return "SideStore could not prepare the app package, so installation did not start."
+            case .reviewProvisioning:
+                return "SideStore could not prepare provisioning data for signing."
+            case .reviewSigning:
+                return "SideStore could not sign the app locally."
+            case .checkConnection:
+                return "SideStore could not transfer the app to the device, so installation did not start."
+            case .reconcileDevice:
+                return "SideStore could not confirm the installation result."
+            case .reloadStatus:
+                return "SideStore finished the installation step but could not confirm the saved result."
+            }
+        }
         switch stage {
         case .hostContainer: return "SideStore could not start because the authoritative host container is unavailable."
         case .storagePreparation: return "SideStore could not start because its existing data storage could not be prepared."
@@ -17302,6 +17429,22 @@ public struct CombinedFailure: Error, LocalizedError {
                 return "Reload status and inspect the current recovery request before trying again. No recovery record was cleared by this refusal."
             }
         }
+        if let installContext {
+            switch installContext.recovery {
+            case .rebuildPackage:
+                return "Select the app again so SideStore can rebuild its signed package."
+            case .reviewProvisioning:
+                return "Copy Diagnostics and review the selected certificate and provisioning profiles before retrying."
+            case .reviewSigning:
+                return "Copy Diagnostics and review the app's signing identity before retrying."
+            case .checkConnection:
+                return "Check the device connection and LocalDevVPN, then start a new attempt. This step did not install anything."
+            case .reconcileDevice:
+                return "Check whether the app is installed and whether its expiration changed before starting another attempt. Do not repeat the installation until its state is known."
+            case .reloadStatus:
+                return "Reload the installed app and its expiration. Do not repeat the installation unless a new attempt is actually needed."
+            }
+        }
         switch stage {
         case .command where operation == "delete" && code == .timedOut:
             return "Reload the installed app list and verify the deletion before trying another delete."
@@ -17359,7 +17502,7 @@ public struct CombinedFailure: Error, LocalizedError {
             authenticationState = " auth_diagnostic_state=\(state)"
         } else { authenticationState = "" }
         let signingDetails = signingContext.filter { $0.key != V3CMSSignerDiagnostic.contextKey && $0.key != V3TemporaryAnisetteTrace.contextKey && $0.key != V3TemporaryADIConsumption.contextKey && $0.key != V3LoginDiagnosticSnapshot.contextKey && $0.key != V3ConstructorFaultDiagnostic.contextKey && $0.key != V3AuthenticationRequestSnapshot.contextKey && $0.key != V3AuthenticationHeaderProvenance.contextKey && $0.key != V3AuthenticationProviderObservation.contextKey && $0.key != V3AuthenticationDiagnostics.stateKey && $0.key != V3ProvisioningCauseDiagnostic.contextKey }.sorted(by: { $0.key < $1.key }).map { " \($0.key)=\($0.value)" }.joined()
-        return "schema=1 diagnostic_code=\(diagnosticCode) builder_commit=\(V3DiagnosticBuild.commit) operation=\(operation) stage=\(stage.rawValue) code=\(code.rawValue) correlation=\(correlationID) underlying_domain=\(underlyingDomain) underlying_code=\(displayedUnderlyingCode) retryable=\(retryable.map(String.init) ?? "unknown") source_step=\(sourceStep?.rawValue ?? "unknown") safe_cause=\(safeCause?.rawValue ?? "unknown")" + signingDetails + (signingContext[V3CMSSignerDiagnostic.contextKey].flatMap(V3CMSSignerDiagnostic.init(encoded:))?.technicalDetails ?? "") + authenticationState + (signingContext[V3ProvisioningCauseDiagnostic.contextKey].flatMap(V3ProvisioningCauseDiagnostic.init(encoded:))?.technicalDetails ?? "") + (signingContext[V3ConstructorFaultDiagnostic.contextKey].flatMap(V3ConstructorFaultDiagnostic.init(encoded:))?.technicalDetails ?? "") + installVerdict + requestContextSuffix + (launchContext?.technicalDetails ?? "") + (temporaryAnisetteTrace?.technicalDetails ?? "") + (signingContext[V3TemporaryADIConsumption.contextKey].flatMap(V3TemporaryADIConsumption.init(encoded:))?.technicalDetails ?? "") + (signingContext[V3LoginDiagnosticSnapshot.contextKey].flatMap(V3LoginDiagnosticSnapshot.init(encoded:))?.technicalDetails ?? "") + (operation == "signIn" ? V3AuthenticationDiagnostics.technicalDetails(signingContext) : "")
+        return "schema=1 diagnostic_code=\(diagnosticCode) builder_commit=\(V3DiagnosticBuild.commit) operation=\(operation) stage=\(stage.rawValue) code=\(code.rawValue) correlation=\(correlationID) underlying_domain=\(underlyingDomain) underlying_code=\(displayedUnderlyingCode) retryable=\(retryable.map(String.init) ?? "unknown") source_step=\(sourceStep?.rawValue ?? "unknown") safe_cause=\(safeCause?.rawValue ?? "unknown")" + (installContext.map { " " + $0.technicalDetails } ?? "") + signingDetails + (signingContext[V3CMSSignerDiagnostic.contextKey].flatMap(V3CMSSignerDiagnostic.init(encoded:))?.technicalDetails ?? "") + authenticationState + (signingContext[V3ProvisioningCauseDiagnostic.contextKey].flatMap(V3ProvisioningCauseDiagnostic.init(encoded:))?.technicalDetails ?? "") + (signingContext[V3ConstructorFaultDiagnostic.contextKey].flatMap(V3ConstructorFaultDiagnostic.init(encoded:))?.technicalDetails ?? "") + installVerdict + requestContextSuffix + (launchContext?.technicalDetails ?? "") + (temporaryAnisetteTrace?.technicalDetails ?? "") + (signingContext[V3TemporaryADIConsumption.contextKey].flatMap(V3TemporaryADIConsumption.init(encoded:))?.technicalDetails ?? "") + (signingContext[V3LoginDiagnosticSnapshot.contextKey].flatMap(V3LoginDiagnosticSnapshot.init(encoded:))?.technicalDetails ?? "") + (operation == "signIn" ? V3AuthenticationDiagnostics.technicalDetails(signingContext) : "")
     }
     public var temporaryAnisetteTrace: V3TemporaryAnisetteTrace? {
         signingContext[V3TemporaryAnisetteTrace.contextKey].flatMap(V3TemporaryAnisetteTrace.init(encoded:))
@@ -17399,7 +17542,7 @@ public struct CombinedFailure: Error, LocalizedError {
         CombinedFailure(operation: operation, stage: stage, code: code, id: id,
             underlying: NSError(domain: underlyingDomain, code: underlyingCode),
             retryable: retryable, safeCause: safeCause, sourceStep: sourceStep, signingContext: signingContext,
-            launchContext: launchContext)
+            launchContext: launchContext, installContext: installContext)
     }
     public var wire: [String: Any] {
         let safeUnderlying = Self.safeWireUnderlying(domain: underlyingDomain, code: underlyingCode)
@@ -17409,6 +17552,7 @@ public struct CombinedFailure: Error, LocalizedError {
         if let safeCause { result["safeCause"] = safeCause.rawValue }
         if let sourceStep { result["sourceStep"] = sourceStep.rawValue }
         if !signingContext.isEmpty { result["signingContext"] = signingContext }
+        if let installContext { result["installContext"] = installContext.encoded }
         if let retryable { result["retryable"] = retryable }
         result = V3AuthenticationDiagnostics.boundingWire(result)
         result = V3LoginDiagnosticSnapshot.boundingWire(result)
@@ -17426,7 +17570,7 @@ public struct CombinedFailure: Error, LocalizedError {
         return decode(value, expectedID: expectedID)
     }
     public static func decode(_ value: [String: Any], expectedID: String) -> CombinedFailure? {
-        guard Set(value.keys).isSubset(of: ["version", "operation", "stage", "code", "correlationID", "underlyingDomain", "underlyingCode", "retryable", "safeCause", "sourceStep", "signingContext"]),
+        guard Set(value.keys).isSubset(of: ["version", "operation", "stage", "code", "correlationID", "underlyingDomain", "underlyingCode", "retryable", "safeCause", "sourceStep", "signingContext", "installContext"]),
               Self.strictInteger(value["version"]) == 1,
               Self.uuidCorrelationMatches(value["correlationID"] as? String, expectedID: expectedID),
               let operation = value["operation"] as? String, operations.contains(operation),
@@ -17452,9 +17596,16 @@ public struct CombinedFailure: Error, LocalizedError {
         if let retry = value["retryable"] {
             guard let bool = retry as? NSNumber, CFGetTypeID(bool) == CFBooleanGetTypeID() else { return nil }
         }
+        let installContext: V3InstallEvidence?
+        if let raw = value["installContext"] {
+            guard let encoded = raw as? String,
+                  let parsed = V3InstallEvidence(encoded: encoded) else { return nil }
+            installContext = parsed
+        } else { installContext = nil }
         return CombinedFailure(operation: operation, stage: stage, code: code, id: expectedID,
             underlying: NSError(domain: domain, code: number), retryable: value["retryable"] as? Bool,
-            safeCause: safeCause, sourceStep: sourceStep, signingContext: signingContext)
+            safeCause: safeCause, sourceStep: sourceStep, signingContext: signingContext,
+            installContext: installContext)
     }
 
     private static func strictInteger(_ value: Any?) -> Int? {
@@ -17479,7 +17630,8 @@ public struct CombinedFailure: Error, LocalizedError {
             return CombinedFailure(operation: known.operation, stage: known.stage, code: known.code,
                 id: known.correlationID, underlying: NSError(domain: known.underlyingDomain, code: known.underlyingCode),
                 retryable: known.retryable, safeCause: known.safeCause, sourceStep: known.sourceStep,
-                signingContext: known.signingContext, launchContext: retainedContext)
+                signingContext: known.signingContext, launchContext: retainedContext,
+                installContext: known.installContext)
         }
         if let launchContext {
             return CombinedFailure(operation: operation, stage: stage, code: code, id: id,
@@ -17535,7 +17687,8 @@ public struct CombinedFailure: Error, LocalizedError {
             return CombinedFailure(operation: known.operation, stage: known.stage, code: known.code,
                 id: id, underlying: NSError(domain: known.underlyingDomain, code: known.underlyingCode),
                 retryable: known.retryable, safeCause: known.safeCause, sourceStep: known.sourceStep,
-                signingContext: context, launchContext: known.launchContext)
+                signingContext: context, launchContext: known.launchContext,
+                installContext: known.installContext)
         }
         if let attempt = error as? V3AnisetteAttemptError {
             let known = capture(attempt.underlying, operation: operation, stage: stage,
@@ -17545,7 +17698,8 @@ public struct CombinedFailure: Error, LocalizedError {
             return CombinedFailure(operation: known.operation, stage: known.stage, code: known.code,
                 id: id, underlying: NSError(domain: known.underlyingDomain, code: known.underlyingCode),
                 retryable: known.retryable, safeCause: known.safeCause, sourceStep: known.sourceStep,
-                signingContext: context, launchContext: known.launchContext)
+                signingContext: context, launchContext: known.launchContext,
+                installContext: known.installContext)
         }
         if error is LCAnisettePairError {
             return V3AccountOperationError(step: .anisetteFetch, kind: .anisetteIdentityStateInvalid,
