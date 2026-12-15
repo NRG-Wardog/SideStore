@@ -7,7 +7,10 @@ class Contract(unittest.TestCase):
   root='SideStore/Core/Operations/PipelineOperations/'
   fetch=source(root+'FetchProvisioningProfilesOperation.swift')
   resign=source(root+'ResignAppOperation.swift')
-  self.assertEqual(fetch.count('V3ExtensionIdentifier.rebase('),3)
+  # Four reviewed rebase sites: the two extension-profile paths, the
+  # preferred-parent extension path, and the parent-identity path for the host
+  # bundle. The count is a regression proxy against global replacement.
+  self.assertEqual(fetch.count('V3ExtensionIdentifier.rebase('),4)
   self.assertEqual(resign.count('V3ExtensionIdentifier.rebase('),1)
   self.assertNotIn('.replacingOccurrences(of: targetAppBundle.bundleIdentifier',fetch+resign)
   self.assertNotIn('profiles.values.first!',s)

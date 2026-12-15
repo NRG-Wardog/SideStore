@@ -41,7 +41,11 @@ def common(source):
     # Compose the maintained declarations, never a fixture-local model. Repeat
     # to a fixed point because each declaration names the other.
     declarations = (('V3ProfileSelectionInvariant', 'public enum V3ProfileSelectionInvariant:'),
-                    ('V3ProfileSelectionEvidence', 'public struct V3ProfileSelectionEvidence:'))
+                    ('V3ProfileSelectionEvidence', 'public struct V3ProfileSelectionEvidence:'),
+                    ('V3InstallRetryDisposition', 'public enum V3InstallRetryDisposition:'),
+                    ('V3InstallOrigin', 'public enum V3InstallOrigin:'),
+                    ('V3InstallRecoveryAction', 'public enum V3InstallRecoveryAction:'),
+                    ('V3InstallEvidence', 'public struct V3InstallEvidence:'))
     added = True
     while added:
         added = False

@@ -145,7 +145,7 @@ enum V3InstallOrigin: String, CaseIterable {
     case pipeline
 }
 
-struct V3InstallEvidence: Equatable {
+public struct V3InstallEvidence: Equatable {
     static let maximumBytes = 192
 
     let origin: V3InstallOrigin
