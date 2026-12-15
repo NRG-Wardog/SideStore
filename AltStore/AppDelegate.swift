@@ -14297,6 +14297,38 @@ final class V3OperationCenter {
         poll(id: id) ?? ["session": id, "state": "failed", "backendSettled": true]
     }
 
+    // A typed service refusal raised while preparing an operation is local,
+    // finite evidence. It must keep its own stage/code instead of inheriting the
+    // requested operation's default stage.
+    private func preparationFailure(_ error: Error, kind: String,
+                                    id: String) -> CombinedFailure? {
+        guard let service = error as? V3SideStoreServiceError else { return nil }
+        let stage: CombinedFailure.Stage
+        let code: CombinedFailure.Code
+        let retryable: Bool?
+        let safeCause: CombinedFailure.SafeCause?
+        switch service {
+        case .notReady:
+            stage = .serviceReadiness; code = .notReady; retryable = true; safeCause = nil
+        case .invalidRequest:
+            stage = .command; code = .invalidConfiguration; retryable = false; safeCause = nil
+        case .notFound:
+            stage = .command; code = .unavailable; retryable = false; safeCause = nil
+        case .unsupported:
+            stage = .command; code = .unsupported; retryable = false; safeCause = nil
+        case .busy:
+            stage = .command; code = .busy; retryable = true; safeCause = .operationInProgress
+        case .authRequired:
+            stage = .authentication; code = .notReady; retryable = false; safeCause = nil
+        case .persistenceUnverified:
+            stage = .persistence; code = .failed; retryable = false; safeCause = nil
+        case .catalogSourceUnavailable:
+            stage = .catalog; code = .unavailable; retryable = false; safeCause = .catalogSourceUnavailable
+        }
+        return CombinedFailure(operation: kind, stage: stage, code: code, id: id,
+            retryable: retryable, safeCause: safeCause)
+    }
+
     private func terminalFailure(id: String, kind: String, error: Error,
                                  pipelineStarted: Bool = true) -> [String: Any] {
         if let required = error as? V3RequiresSourceError {
@@ -14319,7 +14351,10 @@ final class V3OperationCenter {
         // paths, or auth secrets ever leave the SideStore process.
         // The session id is the end-to-end correlation identifier.
         let classifiedError = V3HeadlessPairingFailure.tagIfInvalidPairing(error)
-        var failure = CombinedFailure.capture(classifiedError, operation: kind, stage: stage, id: id)
+        var failure = !pipelineStarted
+            ? (preparationFailure(error, kind: kind, id: id)
+                ?? CombinedFailure.capture(classifiedError, operation: kind, stage: stage, id: id))
+            : CombinedFailure.capture(classifiedError, operation: kind, stage: stage, id: id)
         if ["install", "installURL", "installSharedIPA", "update"].contains(kind) {
             // V3_INSTALL_MUTATION_EVIDENCE_V1: the verification record is the
             // only authority for what the device may already have applied.
@@ -17598,9 +17633,11 @@ public struct CombinedFailure: Error, LocalizedError {
         }
         let installContext: V3InstallEvidence?
         if let raw = value["installContext"] {
-            guard let encoded = raw as? String,
-                  let parsed = V3InstallEvidence(encoded: encoded) else { return nil }
-            installContext = parsed
+            // Optional evidence never invalidates the primary failure. A
+            // malformed record is dropped and the host falls back to its
+            // fail-closed mutation heuristic.
+            guard let encoded = raw as? String else { return nil }
+            installContext = V3InstallEvidence(encoded: encoded)
         } else { installContext = nil }
         return CombinedFailure(operation: operation, stage: stage, code: code, id: expectedID,
             underlying: NSError(domain: domain, code: number), retryable: value["retryable"] as? Bool,
