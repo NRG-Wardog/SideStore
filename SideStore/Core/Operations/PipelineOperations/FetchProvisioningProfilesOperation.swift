@@ -94,6 +94,11 @@ class FetchProvisioningProfilesOperation: BasePipelineOperation<InstallAppOperat
 
         let team = try await AuthManager.shared.getAuthenticatedTeam()
         try await self.context.validateLegacyReplacementAdmission()
+        // App ID capacity is a provisioning prerequisite. Check the main
+        // identifier before the first mutation; extension identifiers are
+        // checked again once ReuseMain has been decided. An unknown limit is
+        // never a stop: Apple's addAppID response stays authoritative.
+        try await self.preflightAppIDCapacity(for: targetAppBundle, team: team)
         if let binding = self.context.legacyReplacementBinding {
             guard team.identifier == binding.teamID else {
                 throw OperationError.invalidParameters("The replacement team changed.")
@@ -139,6 +144,13 @@ class FetchProvisioningProfilesOperation: BasePipelineOperation<InstallAppOperat
         }
         
         self.setProgress(50)
+        // Revalidate with the exact extension identifiers before the task
+        // group registers any of them. Separate profiles need one App ID per
+        // extension in addition to the main identifier.
+        let extensionBundleIdentifiers = try await self.extensionAppIDBundleIdentifiers(
+            for: targetAppBundle, team: team)
+        try await self.preflightAppIDCapacity(for: targetAppBundle, team: team,
+            extensionBundleIdentifiers: extensionBundleIdentifiers)
         self.debugLog("[FetchProvisioningProfiles] Preparing profiles for \(appExtensions.count) app extensions...")
         try await withThrowingTaskGroup(of: (String, ALTProvisioningProfile).self) { group in
             for appExtension in appExtensions {
@@ -300,6 +312,93 @@ class FetchProvisioningProfilesOperation: BasePipelineOperation<InstallAppOperat
         return [context.targetBundleIdentifier: candidate]
     }
 
+    // LC_PROVISIONING_PARENT_ID_UPSTREAM_V1: one resolution shared by the
+    // provisioning call and the capacity preflight so the two cannot disagree.
+    private func parentBundleIdentifier(preferredBundleID: String?, team: ALTTeam) -> String {
+        if let preferredBundleID { return preferredBundleID }
+        if self.context.appendTeamID { return "\(self.context.targetBundleIdentifier).\(team.identifier)" }
+        return self.context.targetBundleIdentifier
+    }
+
+    private func parentBundleIdentifier(for targetAppBundle: ALTApplication, team: ALTTeam) async -> String {
+        let preferred = await self.getPreferredBundleID(for: targetAppBundle, team: team)
+        return parentBundleIdentifier(preferredBundleID: preferred, team: team)
+    }
+
+    private func capacityAccountType(_ team: ALTTeam) -> AppIDCapacityAccountType {
+        switch team.type {
+        case .free: return .free
+        case .individual: return .individual
+        case .organization: return .organization
+        case .unknown: return .unknown
+        @unknown default: return .unknown
+        }
+    }
+
+    private func appIDInventory(team: ALTTeam) async throws -> [ALTAppID] {
+        try await V3RemoteRequestLeases.coalesce(key: "fetch_app_ids_\(team.identifier)") {
+            if let cachedAppIDs = self.context.sharedContext.appIDs {
+                self.debugLog("[FetchProvisioningProfiles] Using cached App IDs from shared context.")
+                return cachedAppIDs
+            }
+            self.debugLog("[FetchProvisioningProfiles] Fetching existing App IDs from Apple...")
+            try await self.context.validateLegacyReplacementAdmission()
+            let fetchedAppIDs = try await DeveloperPortalProxy.shared.fetchAppIDs(for: team)
+            self.context.sharedContext.appIDs = fetchedAppIDs
+            self.verboseLog("[FetchProvisioningProfiles] Found \(fetchedAppIDs.count) existing App IDs on portal.")
+            return fetchedAppIDs
+        }
+    }
+
+    private func extensionAppIDBundleIdentifiers(for targetAppBundle: ALTApplication,
+                                                 team: ALTTeam) async throws -> [String] {
+        guard !self.context.useMainProfile else { return [] }
+        var identifiers: [String] = []
+        let extensions = targetAppBundle.appExtensions.sorted {
+            $0.bundleIdentifier.localizedCaseInsensitiveCompare($1.bundleIdentifier) == .orderedAscending
+        }
+        for appExtension in extensions {
+            let preferred = await self.getPreferredBundleID(for: appExtension, team: team)
+            let parentID = parentBundleIdentifier(preferredBundleID: preferred, team: team)
+            guard let identifier = V3ExtensionIdentifier.rebase(appExtension.bundleIdentifier,
+                from: targetAppBundle.bundleIdentifier, to: parentID) else {
+                throw OperationError.invalidApp(reason: "Extension bundle ID does not start with its parent bundle ID.")
+            }
+            identifiers.append(identifier)
+        }
+        return identifiers
+    }
+
+    // A definitive stop only when the requirement exceeds the visible upper
+    // bound. A paid/unknown limit, or a requirement that fits the upper bound,
+    // proceeds: Apple's registration response remains the authority.
+    private func preflightAppIDCapacity(for targetAppBundle: ALTApplication, team: ALTTeam,
+                                        extensionBundleIdentifiers: [String] = []) async throws {
+        guard self.context.overrideProvisioningProfile == nil,
+              self.context.legacyReplacementBinding == nil else { return }
+        let mainIdentifier = await parentBundleIdentifier(for: targetAppBundle, team: team)
+        let inventory = try await appIDInventory(team: team)
+        let accountType = capacityAccountType(team)
+        let now = Date()
+        let expired = Set(inventory.filter {
+            guard let date = $0.expirationDate else { return false }
+            return date.timeIntervalSince1970.isFinite && date <= now
+        }.map { $0.bundleIdentifier.lowercased() })
+        let availability = AppIDCapacityPolicy.availability(
+            registeredCount: inventory.count, expiredCount: expired.count,
+            applicableLimit: AppIDCapacityPolicy.applicableLimit(for: accountType))
+        let plan = AppIDRequirementPlan.make(
+            requirement: AppIDRequirement(mainBundleIdentifier: mainIdentifier,
+                                          extensionBundleIdentifiers: extensionBundleIdentifiers),
+            registeredBundleIdentifiers: inventory.map { $0.bundleIdentifier },
+            expiredBundleIdentifiers: expired,
+            availability: availability)
+        self.debugLog("[FetchProvisioningProfiles] App ID preflight: registered=\(inventory.count) required=\(plan.required.count) reusable=\(plan.reusable.count) missing=\(plan.missing.count) extensions=\(plan.requiredExtensions)")
+        guard case .insufficient(let required, let available) = plan.decision else { return }
+        throw DeveloperPortalError.maximumAppIDLimitReached(cause:
+            "The team already has \(inventory.count) registered App IDs. This installation needs \(required) new App ID(s) and at most \(available) can be available.")
+    }
+
     private func reuseMainRejectionReasons(app: ALTApplication, profile: ALTProvisioningProfile) async throws -> [String] {
         reuseMainRejectionDetails = [:]
         func rejectAll(_ reason: String) -> [String] {
@@ -385,14 +484,7 @@ class FetchProvisioningProfilesOperation: BasePipelineOperation<InstallAppOperat
                                           team: ALTTeam) async throws -> ALTProvisioningProfile {
         // LC_PROVISIONING_PARENT_ID_UPSTREAM_V1
         let preferredBundleID = await self.getPreferredBundleID(for: targetAppBundle, team: team)
-        let parentID: String
-        if let preferredBundleID {
-            parentID = preferredBundleID
-        } else if self.context.appendTeamID {
-            parentID = "\(self.context.targetBundleIdentifier).\(team.identifier)"
-        } else {
-            parentID = self.context.targetBundleIdentifier
-        }
+        let parentID = self.parentBundleIdentifier(preferredBundleID: preferredBundleID, team: team)
 
         let bundleID: String
         if let binding = self.context.legacyReplacementBinding {
@@ -471,28 +563,26 @@ private extension FetchProvisioningProfilesOperation{
                                name: String,
                                bundleIdentifier: String,
                                team: ALTTeam) async throws -> ALTAppID {
-        let appIDs = try await V3RemoteRequestLeases.coalesce(key: "fetch_app_ids_\(team.identifier)") {
-            if let cachedAppIDs = self.context.sharedContext.appIDs {
-                self.debugLog("[FetchProvisioningProfiles] Using cached App IDs from shared context.")
-                return cachedAppIDs
-            }
-            self.debugLog("[FetchProvisioningProfiles] Fetching existing App IDs from Apple...")
-            try await self.context.validateLegacyReplacementAdmission()
-            let fetchedAppIDs = try await DeveloperPortalProxy.shared.fetchAppIDs(for: team)
-            self.context.sharedContext.appIDs = fetchedAppIDs
-            self.verboseLog("[FetchProvisioningProfiles] Found \(fetchedAppIDs.count) existing App IDs on portal.")
-            return fetchedAppIDs
-        }
+        let appIDs = try await self.appIDInventory(team: team)
         
         if let appID = appIDs.first(where: { $0.bundleIdentifier.lowercased() == bundleIdentifier.lowercased() }) {
             self.debugLog("[FetchProvisioningProfiles] Found existing App ID on portal.")
             return appID
         } else {
+            // Revalidate immediately before the mutation. The shared context
+            // sees IDs registered by parallel extension tasks; a local array
+            // copy would not.
+            let observedCount = self.context.sharedContext.appIDs?.count ?? appIDs.count
+            let accountType = self.capacityAccountType(team)
+            if let limit = AppIDCapacityPolicy.applicableLimit(for: accountType),
+               observedCount >= limit {
+                throw DeveloperPortalError.maximumAppIDLimitReached(cause:
+                    "The team already has \(observedCount) registered App IDs.")
+            }
             let requiredAppIDs = 1 + targetAppBundle.appExtensions.count
-            let availableAppIDs = max(0, Team.maximumFreeAppIDs - appIDs.count)
-            self.verboseLog("[FetchProvisioningProfiles] App ID not found on portal. Required: \(requiredAppIDs), Available: \(availableAppIDs)")
-            
-            let sortedExpirationDates = appIDs.compactMap { $0.expirationDate }.sorted(by: { $0 < $1 })
+            let availableAppIDs = AppIDCapacityPolicy.applicableLimit(for: accountType)
+                .map { max(0, $0 - observedCount) }
+            self.verboseLog("[FetchProvisioningProfiles] App ID not found on portal. Required: \(requiredAppIDs), Available: \(availableAppIDs.map(String.init) ?? "unknown")")
             
             let appIDName = self.sanitizeAppIDName(name: name, bundleIdentifier: bundleIdentifier)
             

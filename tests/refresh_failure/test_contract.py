@@ -13,6 +13,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 HERE = Path(__file__).resolve().parent
+HOST = Path(os.environ.get('V3_HOST_SOURCE_ROOT', str(ROOT.parent / 'LiveContainer')))
 SWIFTC = shutil.which('swiftc')
 
 
@@ -34,7 +35,22 @@ def common(source):
     # declaration lives earlier in AppDelegate outside the contiguous model.
     # Append only for the standalone fixture; composed wire fixtures own it.
     policy = declaration(source, 'enum V3AuthFailureDiagnosticsPolicy {')
-    return 'import Foundation\nimport CoreFoundation\n' + model + '\n' + policy + '\n'
+    result = 'import Foundation\nimport CoreFoundation\n' + model + '\n' + policy + '\n'
+    # The combined app's model spans both owners: SideStore declares the
+    # rejection invariant, LiveContainer owns the evidence parser it names.
+    # Compose the maintained declarations, never a fixture-local model. Repeat
+    # to a fixed point because each declaration names the other.
+    declarations = (('V3ProfileSelectionInvariant', 'public enum V3ProfileSelectionInvariant:'),
+                    ('V3ProfileSelectionEvidence', 'public struct V3ProfileSelectionEvidence:'))
+    added = True
+    while added:
+        added = False
+        for name, signature in declarations:
+            if name in result and signature not in result:
+                host_source = (HOST / 'SideStoreSupport/SideStore.swift').read_text()
+                result += '\n' + declaration(host_source, signature) + '\n'
+                added = True
+    return result
 
 
 def generate_source(root, *, include_verification_support=True):
@@ -219,6 +235,9 @@ class RefreshFailureContract(unittest.TestCase):
             self.skipTest('Swift compiler unavailable; refresh failure runtime fixture NOT RUN')
         boundaries, _ = generate_source(ROOT)
         source = common(self.shared) + boundaries
+        evidence = declaration((HOST / 'SideStoreSupport/SideStore.swift').read_text(),
+                               'public struct V3ProfileSelectionEvidence:')
+        self.assertIn(evidence, source)
         source += '\n' + declaration(self.shared, 'enum V3HeadlessPairingFailure {')
         source += '\n' + (HERE / 'pipeline_harness.swift').read_text()
         source += '\n@main struct RunRefreshFailureFixture { static func main() async throws { try RefreshFailureBoundaryHarness.main(); _ = try await certificatePortalBoundaryFixtureCases() } }\n'

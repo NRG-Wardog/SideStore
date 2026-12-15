@@ -316,10 +316,26 @@ final class PipelineExecutor: @unchecked Sendable {
             case .fetchProvisioningProfiles: sourceStep = "provisioningProfileFetch"
             case .verifyCertificate: sourceStep = "certificateValidation"
             case .resignApp: sourceStep = "localCodeSigning"
+            case .updateAppCertificate: sourceStep = "certificateSelection"
+            case .cacheResignedMetadata: sourceStep = "refreshMetadataCache"
             default: break
             }
             if case .refresh = appOperation, sourceStep == nil {
                 sourceStep = V3RefreshFailureBoundary.pipelineStep(step)?.sourceStep.rawValue
+            }
+            // V3_INSTALL_FAILURE_BOUNDARIES_V1: a refresh keeps its five
+            // dedicated boundaries below. Every other pipeline that reaches an
+            // install step reports that step's real responsibility instead of
+            // collapsing packaging, transfer, dispatch and post-install work
+            // into one generic "installation" stage.
+            var installBoundary: V3InstallFailureBoundary?
+            if case .refresh = appOperation {
+                installBoundary = nil
+            } else {
+                installBoundary = V3InstallFailureBoundary.forPipelineStep(step)
+            }
+            if let installBoundary {
+                stage = installBoundary.stage.rawValue
             }
             if let operationError = error as? OperationError, operationError == .notAuthenticated { stage = "authentication" }
             if let portalError = error as? DeveloperPortalError {
@@ -346,9 +362,16 @@ final class PipelineExecutor: @unchecked Sendable {
             }
             if case .refresh = appOperation {
                 facts.merge(lcRefreshFailureFacts(error, sourceStep: sourceStep)) { existing, _ in existing }
-            } else if let certificateError = error as? OCSPValidationError,
-                      case .verificationUnavailable = certificateError {
-                facts["refresh_failure_kind"] = "certificateVerificationUnavailable"
+            } else {
+                // The finite OperationError vocabulary is shared with refresh.
+                // Record it at install boundaries too, so a known typed cause
+                // never degrades to "unknown" only because this is an install.
+                // No new key or value enters the wire contract.
+                facts.merge(lcRefreshFailureFacts(error, sourceStep: sourceStep)) { existing, _ in existing }
+                if let certificateError = error as? OCSPValidationError,
+                   case .verificationUnavailable = certificateError {
+                    facts["refresh_failure_kind"] = "certificateVerificationUnavailable"
+                }
             }
             throw lcStructuredSigningFailure(error, stage: stage, sourceStep: sourceStep, facts: facts)
         }

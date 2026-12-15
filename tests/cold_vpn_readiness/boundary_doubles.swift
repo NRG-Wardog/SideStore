@@ -21,7 +21,18 @@ final class CellularRefreshManager {
     func turnOffDataIfNeeded() async { duringToggle() }
     func turnOnDataIfNeeded() async { restored += 1 }
 }
-struct Profile { var data: Data = Data(); var expirationDate = Date.distantFuture }
+struct Profile {
+    var data: Data = Data()
+    var expirationDate = Date.distantFuture
+    init() {}
+    init(data: Data) throws { self.data = data }
+}
+// The extracted observation decodes the same boundary bytes as the injection
+// path; only the profile representation is a fixture double.
+typealias ALTProvisioningProfile = Profile
+enum V3PreservationRefreshState {
+    static func checkInventoryBounds(_ bytes: [Data]) throws {}
+}
 enum V3RefreshFailureBoundary {
     case provisioningProfileInstallation, refreshRecordUpdate
     func preserving(_ error: Error) -> Error { error }
@@ -43,9 +54,10 @@ typealias InstalledApp = Int
 final class DatabaseContext {
     func perform(_ body: () throws -> InstalledApp) async throws -> InstalledApp { try body() }
 }
-// This readiness fixture exercises non-preservation injection only. Preserve
-// the actual optional dependency without manufacturing origin authorization.
-// Preservation admission is exercised by the separate actual-source suite.
+// This readiness fixture exercises the standard observation and the
+// preservation baseline readback only. Preserve the actual optional dependency
+// without manufacturing origin authorization; preservation admission and
+// injection are exercised by the separate actual-source suite.
 struct InertPreservationRefreshState {
     func validateOriginAdmission() throws {
         fatalError("Preservation origin admission requires its actual-source fixture")
@@ -55,9 +67,13 @@ struct InertPreservationRefreshState {
     }
 }
 final class InjectionContext {
- let isPreservationRefresh = false
+ // Set per executable case. Both the standard observation read and the
+ // preservation baseline readback are exercised; preservation-only mutation
+ // paths stay inert and fail closed below.
+ var isPreservationRefresh = false
  let preservationRefreshState: InertPreservationRefreshState? = nil
  let dbBackgroundContext = DatabaseContext()
+ var readInstalledProvisioningProfiles: (() async throws -> [Data])?
  var refreshVerification: V3RefreshVerification?
  var recordRefreshVerification: ((V3RefreshVerification) -> Void)?
 }
@@ -71,9 +87,16 @@ final class InjectionHarness {
     let context = InjectionContext()
     var persisted = 0
     var reads = 0
+    var readableBytes: [Data] = []
+    var observedBaselineProfiles: [Profile]?
     var duringRead: () -> Void = {}
     func verificationNow() -> Date { Date() }
-    func readProfilesWithoutMutation() async -> [Profile]? { reads += 1; duringRead(); return nil }
+    // One read boundary shared with the extracted observation. Preservation
+    // inventory bounds remain in the actual-source preservation suite.
+    func readProfilesWithoutMutation() async -> [Profile]? {
+        guard let read = context.readInstalledProvisioningProfiles else { return nil }
+        do { return try await read().map { try Profile(data: $0) } } catch { return nil }
+    }
     func setProgress(_ value: Int) {}
     func selectProfiles(_ profiles: [String: Profile], in context: DatabaseContext) throws -> InstalledApp { fatalError("Preservation reselection has its own actual-source fixture") }
     func validateFreshPreservationSnapshot(_ profiles: [String: Profile]) async throws -> [Profile] { fatalError("Preservation path has a separate actual-source integration fixture") }

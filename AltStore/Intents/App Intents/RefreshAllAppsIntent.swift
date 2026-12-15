@@ -144,7 +144,7 @@ struct RefreshAllAppsIntent: AppIntent, CustomIntentMigratedAppIntent, Predictab
             }
             
             trace.record(.wrapperCompleted)
-            return .result(dialog: "All apps have been refreshed.")
+            return .result(dialog: "Refresh request finished. Open the app to review verification and expiration.")
         }
         catch
         {

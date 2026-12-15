@@ -67,7 +67,8 @@ class Hooks(unittest.TestCase):
   install=read('PipelineOperations/InstallAppOperation.swift')
   save=decl(install[install.index('// V3_LEGACY_REPLACEMENT_POST_ACK_SAVE_V1:'):],'        if context.legacyReplacementBinding != nil {')
   app=(ROOT/'AltStore/AppDelegate.swift').read_text()
-  persistence='struct CombinedFailure {\n'+decl(app,'    public enum Stage:')+'\n'+decl(app,'    public enum SafeCause:')+'\n}\n'+decl(app,'struct V3PostMutationPersistenceError:')+'\n'+decl(app,'enum V3MutationPersistencePolicy {')
+  pipeline=(ROOT/'SideStore/Core/Operations/PipelineExecutor.swift').read_text()
+  persistence='struct CombinedFailure {\n'+decl(app,'    public enum Stage:')+'\n'+decl(app,'    public enum SourceStep:')+'\n'+decl(app,'    public enum SafeCause:')+'\n}\n'+decl(app,'struct V3PostMutationPersistenceError:')+'\n'+decl(app,'enum V3MutationPersistencePolicy {')+'\n'+decl(pipeline,'enum V3RefreshFailureBoundary:')
   actual+='\nfunc actualPostAcknowledgementSave(context:FixtureContext,backgroundContext:FixtureDB) async throws {\n'+save+'\n}\n'+persistence
   fetch=read('PipelineOperations/FetchProvisioningProfilesOperation.swift')
   flag=next(line.strip() for line in fetch.splitlines() if line.strip().startswith('self.context.validateExtensionSigningCapabilities ='))

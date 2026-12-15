@@ -29,9 +29,45 @@ class DeveloperServicesViewModel: ObservableObject {
 
     @Published var team: ALTTeam?
 
+    // Capacity is derived, never guessed. `capacity` is nil until something
+    // was read, and its authority says whether that read is still current.
+    @Published var capacity: AppIDCapacitySummary?
+    @Published var inventoryObservedAt: Date?
+
     var isPaidAccount: Bool {
         guard let team = self.team else { return false }
         return team.isPaid
+    }
+
+    private func activeAppFacts(team: ALTTeam?) -> (limit: Int?, usage: Int) {
+        guard let team else { return (nil, 0) }
+        let activeApps = InstalledApp.fetch(InstalledApp.activeAppsFetchRequest(),
+                                            in: DatabaseManager.shared.viewContext)
+            .filter { $0.team?.identifier == team.identifier && ($0.team?.type ?? .unknown) == .free }
+        return (team.type == .free ? UserDefaults.standard.activeAppsLimit : nil,
+                activeApps.map { $0.requiredActiveSlots }.reduce(0, +))
+    }
+
+    private func refreshCapacity(readSucceeded: Bool, now: Date = Date()) {
+        let accountType = AppIDCapacityAccountType(portalType: team.map { "\($0.type)" } ?? "")
+        let inventory = inventoryObservedAt.map { observedAt in
+            AppIDInventory(entries: appIDs.map {
+                AppIDInventoryEntry(identifier: $0.identifier, bundleIdentifier: $0.bundleIdentifier,
+                                    expirationDate: $0.expirationDate)
+            }, observedAt: observedAt)
+        }
+        let authority = AppIDCapacityPolicy.authority(observedAt: inventoryObservedAt, now: now,
+                                                      latestReadSucceeded: readSucceeded)
+        let active = activeAppFacts(team: team)
+        capacity = AppIDCapacitySummary.make(accountType: accountType, inventory: inventory,
+            authority: authority, activeAppLimit: active.limit,
+            activeAppUsage: active.usage, now: now)
+    }
+
+    private func recordInventoryRead(_ appIDs: [ALTAppID]) {
+        self.appIDs = appIDs.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+        self.inventoryObservedAt = Date()
+        refreshCapacity(readSucceeded: true)
     }
 
     func showToastMessage(_ message: String) {
@@ -53,13 +89,15 @@ class DeveloperServicesViewModel: ObservableObject {
             async let fetchedCerts = DeveloperPortalProxy.shared.fetchCertificates()
 
             let (appIDs, profiles, groups, devices, certs) = try await (fetchedAppIDs, fetchedProfiles, fetchedGroups, fetchedDevices, fetchedCerts)
-            self.appIDs = appIDs.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+            self.recordInventoryRead(appIDs)
             self.profiles = profiles.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
             self.appGroups = groups.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
             self.devices = devices.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
             self.certificates = certs.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
         } catch {
             debugLog("[DeveloperServices] loadAll failed: \(error)")
+            // Keep the last inventory visible but never as current.
+            refreshCapacity(readSucceeded: false)
             if !(error is CancellationError) {
                 self.errorMessage = error.localizedDescription
             }
@@ -100,8 +138,9 @@ class DeveloperServicesViewModel: ObservableObject {
         defer { self.isLoading = false }
         do {
             let ids = try await DeveloperPortalProxy.shared.fetchAppIDs()
-            self.appIDs = ids.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+            self.recordInventoryRead(ids)
         } catch {
+            refreshCapacity(readSucceeded: false)
             if !(error is CancellationError) {
                 self.errorMessage = error.localizedDescription
             }
@@ -113,8 +152,7 @@ class DeveloperServicesViewModel: ObservableObject {
         defer { self.isActionLoading = false }
         do {
             let newAppID = try await DeveloperPortalProxy.shared.addAppID(name: name, bundleIdentifier: bundleIdentifier)
-            self.appIDs.append(newAppID)
-            self.appIDs.sort { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+            self.recordInventoryRead(self.appIDs + [newAppID])
             self.showToastMessage("Registered App ID '\(newAppID.name)'")
             return true
         } catch {
@@ -128,7 +166,10 @@ class DeveloperServicesViewModel: ObservableObject {
         defer { self.isActionLoading = false }
         do {
             _ = try await DeveloperPortalProxy.shared.deleteAppID(appID)
-            self.appIDs.removeAll { $0.identifier == appID.identifier }
+            // A deletion removes the row but may not free the slot until the
+            // identifier expires; the inventory count is the visible fact and
+            // capacity keeps its upper-bound meaning.
+            self.recordInventoryRead(self.appIDs.filter { $0.identifier != appID.identifier })
             self.showToastMessage("Deleted App ID '\(appID.name)'")
             return true
         } catch {

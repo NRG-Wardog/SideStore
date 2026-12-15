@@ -10,10 +10,40 @@ import unittest
 ROOT = Path(__file__).resolve().parents[2]
 RUNNER = ROOT / 'SideStore/Core/Operations/PipelineRunner.swift'
 
+def actual_braced_declaration(source, marker):
+    # Match the declaration's own braces so later declarations are never
+    # pulled into an extracted runtime fixture.
+    start = source.index(marker)
+    end = source.index('{', start) + 1
+    depth = 1
+    while depth:
+        depth += (source[end] == '{') - (source[end] == '}')
+        end += 1
+    return source[start:end]
+
+
+def actual_observation_fragment(refresh):
+    # Pre-selection read-only observation. The standard path reads here and
+    # reuses the inventory as its baseline; the preservation path skips it and
+    # performs its own baseline readback below. Stop before selection, which
+    # has its own actual-source suite and an inert fixture double.
+    return refresh[refresh.index('        let readsBeforeSelection = !self.context.isPreservationRefresh'):
+                   refresh.index('        let selection = try await dbContext.perform {')]
+
+
+def actual_installed_profile_read_model(refresh):
+    return actual_braced_declaration(refresh, '    private struct InstalledProfileRead {')
+
+
+def actual_installed_profile_read_method(refresh):
+    return actual_braced_declaration(refresh, '    private func readInstalledProfilesForObservation()')
+
+
 def actual_injection_fragment(refresh):
-    # Preserve the actual pre-mutation baseline await and its ownership fence.
-    # The continuation consumes this value during post-install verification.
-    baseline = refresh[refresh.index('        var before = await self.readProfilesWithoutMutation()'):
+    # Preserve the actual pre-mutation baseline and its ownership fence. The
+    # standard path reuses the pre-selection read-only observation; the
+    # preservation path still performs its own bounded await.
+    baseline = refresh[refresh.index('        var before = self.observedBaselineProfiles'):
                        refresh.index('        self.setProgress(10)')]
     # Include the actual local dispatch state used by the typed pre-dispatch
     # catch. Do not synthesize a value or strip the production guard.
@@ -24,8 +54,13 @@ def actual_injection_fragment(refresh):
 
 def actual_selection_failure(refresh):
     # The catch and its finite facts use the production error type, not a stub.
-    return refresh[refresh.index('struct V3RefreshSelectionFailure:'):
-                   refresh.index('final class RefreshAppOperation:')]
+    return actual_braced_declaration(refresh, 'struct V3RefreshSelectionFailure:')
+
+
+def actual_post_dispatch_failure(refresh):
+    # The preservation guard throws the production post-dispatch error type.
+    # Match its own braces so later declarations are never pulled in.
+    return actual_braced_declaration(refresh, 'enum V3PreservationPostDispatchFailure:')
 
 def actual_verification_fields(refresh):
     # Use the actual finite enum cases, default fields and wire representation.
@@ -96,8 +131,16 @@ class ColdVPNReadinessTests(unittest.TestCase):
         self.assertEqual(refresh.count('try refreshAdmission?()'), 5)
         execute = refresh.split('    private func validateFreshPreservationSnapshot(', 1)[0]
         self.assertEqual(execute.count('try refreshAdmission?()'), 3)
+        observation = actual_observation_fragment(refresh)
+        self.assertIn('let readsBeforeSelection = !self.context.isPreservationRefresh', observation)
+        self.assertIn('preflightRead = await self.readInstalledProfilesForObservation()', observation)
+        self.assertIn('self.observedBaselineProfiles = preflightRead.profiles', observation)
+        self.assertNotIn('let selection', observation)
+        read = actual_installed_profile_read_method(refresh)
+        self.assertIn('context.readInstalledProvisioningProfiles', read)
+        self.assertIn('V3PreservationRefreshState.checkInventoryBounds(bytes)', read)
         fragment = actual_injection_fragment(refresh)
-        self.assertEqual(fragment.count('var before = await self.readProfilesWithoutMutation()'), 1)
+        self.assertEqual(fragment.count('before = await self.readProfilesWithoutMutation()'), 1)
         self.assertLess(fragment.index('var before ='), fragment.index('try refreshAdmission?()'))
         self.assertLess(fragment.index('try refreshAdmission?()'), fragment.index('turnOffDataIfNeeded()'))
         self.assertIn('before: before, after: after', fragment)
@@ -130,6 +173,10 @@ class ColdVPNReadinessTests(unittest.TestCase):
         doubles = (ROOT / 'tests/cold_vpn_readiness/boundary_doubles.swift').read_text()
         self.assertNotIn('struct V3RefreshSelectionFailure', doubles)
         self.assertNotIn('struct V3RefreshVerification', doubles)
+        postDispatch = actual_post_dispatch_failure(refresh)
+        self.assertIn('enum V3PreservationPostDispatchFailure:', postDispatch)
+        self.assertIn('static func outcome(for verification: V3RefreshVerification)', postDispatch)
+        self.assertNotIn('V3InstalledProfileObservation', postDispatch)
         fields = actual_verification_fields(refresh)
         self.assertIn('enum ProfileStore: String, Sendable { case matched, mismatch, unavailable }', fields)
         self.assertIn('enum Renewal: String, Sendable { case extended, unchanged, shortened, unknown }', fields)
@@ -138,7 +185,7 @@ class ColdVPNReadinessTests(unittest.TestCase):
         self.assertIn('fatalError("Preservation injection requires its actual-source fixture")', doubles)
         self.assertIn('fatalError("Preservation post-readback requires its actual-source fixture")', doubles)
         self.assertNotIn('preservationMutationDispatched', doubles)
-        self.assertIn('let isPreservationRefresh = false', doubles)
+        self.assertIn('var isPreservationRefresh = false', doubles)
         self.assertIn('let preservationRefreshState: InertPreservationRefreshState? = nil', doubles)
         self.assertIn('fatalError("Preservation origin admission requires its actual-source fixture")', doubles)
         self.assertIn('try context.preservationRefreshState?.validateOriginAdmission()', fragment)
@@ -172,12 +219,21 @@ final class V3RefreshReadinessLifetime:''' + production
         native = 'let nativeResult =' + native
         refresh = (ROOT / 'SideStore/Core/Operations/PipelineOperations/RefreshAppOperation.swift').read_text()
         injection = actual_injection_fragment(refresh)
+        observation = actual_observation_fragment(refresh)
         source += '\n' + actual_selection_failure(refresh)
+        source += '\n' + actual_post_dispatch_failure(refresh)
         source += '\n' + actual_verification_fields(refresh)
+        source += '\n' + actual_installed_profile_read_model(refresh)
         source += (ROOT / 'tests/cold_vpn_readiness/boundary_doubles.swift').read_text()
         source += '\nfunc extractedPhase(context: PhaseContext, downloadingApp: DownloadingApp, step: Int, appOperation: FakeOperation, refreshAdmission: (() throws -> Void)?) async throws {\n' + phase + '\n}\n'
         source += '\nfunc extractedNative(transportCore: NativeCore, checkReadinessOwnership: () throws -> Void) async throws {\nlet group = NativeObservationGroup(); let transportObservationConfiguration = V3TransportObservationConfiguration.capture()\n' + native + '\n}\n'
-        source += '\nextension InjectionHarness { func run(profiles: [String: Profile], refreshAdmission: (() throws -> Void)?) async throws -> InstalledApp { let appBundle = 0; let dbContext = context.dbBackgroundContext; let selection = Selection(profiles: Array(profiles.values))\n' + injection + '\n} }\n'
+        source += ('\nextension InjectionHarness {\n' + actual_installed_profile_read_method(refresh) +
+                   '\nfunc run(profiles: [String: Profile], refreshAdmission: (() throws -> Void)?, preservation: Bool = false) async throws -> InstalledApp {\n' +
+                   'context.isPreservationRefresh = preservation\n' +
+                   'context.readInstalledProvisioningProfiles = { [unowned self] in reads += 1; duringRead(); return readableBytes }\n' +
+                   'let dbContext = context.dbBackgroundContext\n' +
+                   'let selection = Selection(profiles: Array(profiles.values))\n' +
+                   observation + injection + '\n} }\n')
         production_source = source
         source += (ROOT / 'tests/cold_vpn_readiness/runtime_cases.swift').read_text()
         with tempfile.TemporaryDirectory(prefix='cold-vpn-') as tmp:

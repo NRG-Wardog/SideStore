@@ -407,7 +407,9 @@ public class DatabaseManager: @unchecked Sendable
             for appExtension in localAppBundle.appExtensions
             {
                 let resignedBundleID = appExtension.bundleIdentifier
-                let originalBundleID = resignedBundleID.replacingOccurrences(of: localAppBundle.bundleIdentifier, with: StoreApp.altstoreAppID)
+                // Rebase only the leading host component; an extension suffix that
+                // repeats the host ID is part of the extension's own identity.
+                let originalBundleID = V3ExtensionIdentifier.rebase(resignedBundleID, from: localAppBundle.bundleIdentifier, to: StoreApp.altstoreAppID) ?? resignedBundleID
                 
                 let installedExtension: InstalledExtension
                 
@@ -453,19 +455,18 @@ public class DatabaseManager: @unchecked Sendable
             }
             
             let cachedRefreshedDate = installedApp.refreshedDate
-            let cachedExpirationDate = installedApp.expirationDate
                         
             // Must go after comparing versions to see if we need to update our cached AltStore app bundle.
             self.reconcileSelfFromSelfBinary(installedApp: installedApp, localAppBundle: localAppBundle, serialNumber: serialNumber)
             
             if installedApp.refreshedDate < cachedRefreshedDate
             {
-                // Embedded provisioning profile has a creation date older than our refreshed date.
-                // This most likely means we've refreshed the app since then, and profile is now outdated,
-                // so use cached dates instead (i.e. not the dates updated from provisioning profile).
-                
+                // The running binary may predate the last recorded refresh, so
+                // keep the newer informational refresh date. Never restore a
+                // cached expiration: the embedded profile is the only authority
+                // for this installed binary's lifetime, and a cached date must
+                // not extend an already expired observation.
                 installedApp.refreshedDate = cachedRefreshedDate
-                installedApp.expirationDate = cachedExpirationDate
             }
             
             try V3DatabaseStartupObservedFailure.observing(.databaseSaveFailed) {

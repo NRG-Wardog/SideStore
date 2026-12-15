@@ -75,9 +75,15 @@ struct AppIDsListView: View {
                                         .foregroundColor(.secondary)
                                     Spacer()
                                     if let expiration = appID.expirationDate {
-                                        Text("Expires: \(formatDate(expiration))")
+                                        Text(expiration < Date()
+                                             ? "Expired: \(formatDate(expiration))"
+                                             : "Expires: \(formatDate(expiration))")
                                             .font(.caption)
                                             .foregroundColor(expiration < Date() ? .red : .secondary)
+                                    } else {
+                                        Text("Expiration unavailable")
+                                            .font(.caption)
+                                            .foregroundColor(.secondary)
                                     }
                                 }
                             }

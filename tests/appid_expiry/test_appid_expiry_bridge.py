@@ -25,7 +25,10 @@ class AppIDExpiryBridgeTests(unittest.TestCase):
         self.assertNotIn('Date()', row)
         self.assertNotIn('expirationDate ??', row)
         self.assertIn('fetchAppIDs().map(developerAppIDRow)', source)
-        self.assertIn('accountScopedRead("appIDs") { try await V3BackendCommands.developerAppIDs() }', source)
+        # The App ID read stays account-scoped; its reply now also carries the
+        # derived capacity envelope from the same single portal fetch.
+        self.assertIn('accountScopedReadEnvelope { try await V3BackendCommands.developerAppIDInventory() }', source)
+        self.assertIn('"appIDs": appIDs.map(developerAppIDRow),', source)
 
     @unittest.skipUnless(SWIFT, 'Swift compiler unavailable')
     def test_production_encoder_plist_round_trip(self):

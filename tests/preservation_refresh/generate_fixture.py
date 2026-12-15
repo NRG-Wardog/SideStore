@@ -16,9 +16,12 @@ def generate(out):
     service=ROOT/'AltStore/AppDelegate.swift'
     doubles=ROOT/'tests/refresh_truth/operation_doubles.swift'
     policy=extract(refresh.read_text(),'enum PreservedProfilePolicy {')
-    helper=extract(fetch.read_text(),'private func fetchPreservingInstalledAuthorization()')
-    # Actual dispatch must take this path before ordinary registration/group logic.
     source=fetch.read_text()
+    helper=extract(source,'private func fetchPreservingInstalledAuthorization()')
+    # The selection path calls the production extension-identity rebase helper;
+    # compose its actual declaration instead of redeclaring or stubbing it.
+    extensionIdentifier=extract(source,'enum V3ExtensionIdentifier {')
+    # Actual dispatch must take this path before ordinary registration/group logic.
     assert source.index('if context.isPreservationRefresh {') < source.index('guard let targetAppBundle')
     assert 'return try await fetchPreservingInstalledAuthorization()' in source
     code='\n'.join(line for line in helper.splitlines() if not line.strip().startswith('//'))
@@ -38,7 +41,7 @@ def generate(out):
     binding=extract(service.read_text(),'struct V3LegacyReplacementBinding:')
     contexts=ROOT/'SideStore/Core/Operations/OperationContexts.swift'
     registry=extract(contexts.read_text(),'enum V3ValidatedReuseMainRegistry {')
-    integration='\n'.join([decoder.read_text(),binding,registry,doubles.read_text(),operation,metadataHarness,(here/'BoundaryDoubles.swift').read_text(),singleAttempt,retryClassifier,
+    integration='\n'.join([decoder.read_text(),binding,registry,doubles.read_text(),extensionIdentifier,operation,metadataHarness,(here/'BoundaryDoubles.swift').read_text(),singleAttempt,retryClassifier,
       'final class FetchHarness: BasePipelineOperation<InstallAppOperationContext, [String: ALTProvisioningProfile]> {\n'+helper+'\nfunc run() async throws -> [String: ALTProvisioningProfile] { try await fetchPreservingInstalledAuthorization() }\n}',
       (here/'OriginAdapterCases.swift').read_text(),(here/'AuthenticatedAdapterCases.swift').read_text(),(here/'IntegrationCases.swift').read_text()])
     out.mkdir(parents=True,exist_ok=True)

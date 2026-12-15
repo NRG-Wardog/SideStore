@@ -40,6 +40,24 @@ final class FixtureDB {
  func save()throws {saved+=1;if fail {throw OperationError.invalidParameters("synthetic")};hasChanges=false}
 }
 
+// Boundary-classifier doubles. tests/refresh_failure owns the real
+// lcRefreshFailureFacts/lcStructuredSigningFailure semantics; the legacy hook
+// fixture only needs their observable persistence classification while the
+// actual V3RefreshFailureBoundary enum is composed from production.
+enum PipelineStep { case updateAppCertificate, cacheResignedMetadata, refreshApp }
+func lcRefreshFailureFacts(_ error: Error, sourceStep: String? = nil) -> [String: String] { [:] }
+func lcStructuredSigningFailure(_ error: Error, stage: String, sourceStep: String?,
+                                facts: [String: String] = [:], portalResponse: Bool = false) -> NSError {
+ let native=error as NSError
+ var info:[String:Any]=[NSLocalizedDescriptionKey:"SideStore could not complete this pipeline step."]
+ info["LCStructuredFailureStageV1"]=stage
+ if let sourceStep {info["LCStructuredFailureSourceV1"]=sourceStep}
+ for key in ["LCStructuredFailureStageV1","LCStructuredFailureSourceV1","LCStructuredFailureCauseV1"] {
+  if let prior=native.userInfo[key] as? String {info[key]=prior}
+ }
+ return NSError(domain:native.domain,code:native.code,userInfo:info)
+}
+
 enum SignerError: Error { case invalidApp(cause:String) }
 struct StrategyApp { var entitlements:[String:any Sendable] }
 struct StrategyProfile { var teamIdentifier="T" }

@@ -124,6 +124,17 @@
               CellularRefreshManager.shared.restored == 0,
               "baseline read expiry blocks before cellular toggle and mutation")
 
+        let preservationLifetime = V3RefreshReadinessLifetime(), preservationBlocked = InjectionHarness()
+        preservationBlocked.duringRead = { preservationLifetime.expire() }
+        do {
+            _ = try await preservationBlocked.run(profiles: ["a": .init()],
+                refreshAdmission: { try preservationLifetime.check() }, preservation: true)
+            fatalError("expired preservation readback injected profile")
+        } catch OperationError.timedOut {}
+        check(preservationBlocked.reads == 1 && InjectionEvidence.shared.count == 0 &&
+              preservationBlocked.persisted == 0 && CellularRefreshManager.shared.restored == 0,
+              "preservation baseline readback expiry blocks before cellular toggle and mutation")
+
         let before = V3RefreshReadinessLifetime(), injection = InjectionEvidence.shared
         let blocked = InjectionHarness()
         CellularRefreshManager.shared.duringToggle = { before.expire() }
@@ -137,8 +148,8 @@
         CellularRefreshManager.shared.duringToggle = {}
         injection.afterInjection = { after.expire() }
         _ = try await admitted.run(profiles: ["a": .init(), "b": .init()], refreshAdmission: { try after.check() })
-        check(injection.count == 2 && admitted.persisted == 1,
-              "expiry after dispatch does not interrupt profile set or database persistence")
+        check(injection.count == 2 && admitted.persisted == 1 && admitted.reads == 2,
+              "expiry after dispatch does not interrupt profile set, post-readback or database persistence")
 
         let core = NativeCore()
         time = 0

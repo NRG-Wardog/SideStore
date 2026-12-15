@@ -54,7 +54,19 @@
    cases.append("post-ack-cancel-still-persists-once")
   }
   do {let c=context();let db=FixtureDB();db.fail=true;var typed=false
-   do {try await actualPostAcknowledgementSave(context:c,backgroundContext:db)}catch is V3PostMutationPersistenceError {typed=true}catch{}
+   // The save block composes the real production boundary; these classify it
+   // without going through the fixture's marker-helper double.
+   precondition(V3RefreshFailureBoundary.refreshRecordUpdate.stage == .persistence)
+   precondition(V3RefreshFailureBoundary.refreshRecordUpdate.sourceStep == .refreshRecordUpdate)
+   precondition(V3RefreshFailureBoundary.pipelineStep(.refreshApp) == .refreshApplication)
+   precondition(V3RefreshFailureBoundary.pipelineStep(.updateAppCertificate) == .certificateSelection)
+   precondition(V3RefreshFailureBoundary.refreshRecordUpdate.preserving(CancellationError()) is CancellationError)
+   do {try await actualPostAcknowledgementSave(context:c,backgroundContext:db)}catch let error as NSError {
+    typed = error.domain==V3PostMutationPersistenceError.errorDomain && error.code==1
+     && error.userInfo["LCStructuredFailureStageV1"] as? String=="persistence"
+     && error.userInfo["LCStructuredFailureSourceV1"] as? String=="refreshRecordUpdate"
+     && error.userInfo["LCStructuredFailureCauseV1"] as? String=="operationPersistenceFailed"
+   }catch{}
    precondition(typed && db.saved==1 && db.hasChanges);cases.append("post-ack-save-failure-not-success")
   }
   let root=FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString,isDirectory:true)

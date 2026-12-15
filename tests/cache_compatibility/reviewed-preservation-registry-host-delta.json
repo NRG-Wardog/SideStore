@@ -13,7 +13,7 @@
     }
   ],
   "additional_cache_key_callers": {
-    "SideStore/Core/Operations/PipelineOperations/InstallAppOperation.swift": "32d0e29015eb452c2206a488eae761fd2cd91d541ec1958844ba5d8cf02146d2",
+    "SideStore/Core/Operations/PipelineOperations/InstallAppOperation.swift": "0ff400f5fec250c35d9a2fc0b8aec95d7c9177ac76f173669abe1228fe505448",
     "SideStore/Core/Operations/PipelineRunner.swift": "af4766d57bfec9c72ff16d93127bfd1ac2a42a7efc2b67acfc648e17ff2d7348"
   }
 }

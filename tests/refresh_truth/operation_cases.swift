@@ -201,7 +201,8 @@
    c.readInstalledProvisioningProfiles={if stopped {throw ProbeError.stopped};return [old.data]}
    let op=RefreshAppOperation(context:c);op.refreshAdmission={if stopped {throw ProbeError.stopped}}
    _=try await op.execute(parentProgress:nil)
-   check("after-ack-owner-expiry-persists",Injection.shared.count==1 && c.refreshVerification?.profileStore == .unavailable && c.dbBackgroundContext.app.expirationDate==fresh.expirationDate)
+   // An ACK without readback is not installed-lifetime evidence: keep the cached record.
+   check("after-ack-owner-expiry-keeps-cached-lifetime",Injection.shared.count==1 && c.refreshVerification?.profileStore == .unavailable && c.dbBackgroundContext.app.expirationDate==Date(timeIntervalSince1970:0))
   }
   do {
    let c=setup();c.dbBackgroundContext.failUpdate=true;var recorded:V3RefreshVerification?;c.recordRefreshVerification={recorded=$0}
@@ -316,6 +317,119 @@
    c.profileMutationAdmission={if stopped {throw ProbeError.stopped}}
    do {try await InstallationHarness(c).runInstall(resignedAppBundle:signed,certificate:signing);fatalError("expectedfailure")}catch{}
    check("actual-install-baseline-cancel-before-dispatch",Injection.shared.count==0 && c.refreshVerification == nil)
+  }
+  do {
+   // Observation must already exist when selection rejects the inventory.
+   let c=setup();let installedExpired=profile(71,-1000);fixtureProfiles[installedExpired.data]=installedExpired
+   c.dbBackgroundContext.app.expirationDate=now.addingTimeInterval(5000)
+   c.provisioningProfiles?["extra"]=fresh
+   var reads=0;c.readInstalledProvisioningProfiles={reads+=1;return [installedExpired.data]}
+   let op=RefreshAppOperation(context:c);op.verificationNow={now}
+   do {_=try await op.execute(parentProgress:nil);fatalError("expectedfailure")}catch{}
+   check("observation-precedes-selection",reads==1 && op.installedProfileObservation?.authoritativeExpiration==installedExpired.expirationDate && op.installedProfileObservation?.effectiveExpired==true)
+  }
+  do {
+   // Cached metadata says valid; the installed profile is expired.
+   let c=setup();let installedExpired=profile(72,-1000);fixtureProfiles[installedExpired.data]=installedExpired
+   let cached=now.addingTimeInterval(5000);c.dbBackgroundContext.app.expirationDate=cached
+   var reads=0;c.readInstalledProvisioningProfiles={reads+=1;return [installedExpired.data]}
+   let op=RefreshAppOperation(context:c);op.verificationNow={now}
+   _=try await op.execute(parentProgress:nil)
+   let observation=op.installedProfileObservation
+   check("observation-cached-valid-actual-expired",observation?.source == .readback && observation?.cachedExpiration == cached && observation?.authoritativeExpiration == installedExpired.expirationDate && observation?.mainExpired == true && observation?.effectiveExpired == true)
+  }
+  do {
+   // Cached metadata says expired; the installed profile is still valid.
+   let c=setup();let installedValid=profile(73,3000);fixtureProfiles[installedValid.data]=installedValid
+   c.dbBackgroundContext.app.expirationDate=now.addingTimeInterval(-1000)
+   var reads=0;c.readInstalledProvisioningProfiles={reads+=1;return reads==1 ? [installedValid.data]:[fresh.data]}
+   let op=RefreshAppOperation(context:c);op.verificationNow={now}
+   _=try await op.execute(parentProgress:nil)
+   let observation=op.installedProfileObservation
+   check("observation-cached-expired-actual-valid",observation?.authoritativeExpiration == installedValid.expirationDate && observation?.mainExpired == false && observation?.effectiveExpired == false)
+  }
+  do {
+   // Unavailable readback degrades to cachedOnly and never fabricates metadata.
+   let c=setup();let cached=now.addingTimeInterval(5000);c.dbBackgroundContext.app.expirationDate=cached
+   c.readInstalledProvisioningProfiles={throw ProbeError.stopped}
+   let op=RefreshAppOperation(context:c);op.verificationNow={now}
+   _=try await op.execute(parentProgress:nil)
+   let observation=op.installedProfileObservation
+   check("observation-unavailable-readback",observation?.source == .cachedOnly && observation?.mainMatch == .unavailable && observation?.authoritativeExpiration == nil && observation?.effectiveExpired == false && c.dbBackgroundContext.app.expirationDate == cached && c.refreshVerification?.profileStore == .unavailable)
+  }
+  do {
+   // Main profile valid while one installed extension profile has expired.
+   let c=setup(true);let targetExtension=ALTApplication();targetExtension.bundleIdentifier="app.ext"
+   c.targetAppBundle?.appExtensions=[targetExtension]
+   let expiredExtension=profile(74,-1000,"app.ext");fixtureProfiles[expiredExtension.data]=expiredExtension
+   var reads=0;c.readInstalledProvisioningProfiles={reads+=1;return reads==1 ? [old.data,expiredExtension.data]:[fresh.data,freshExt.data]}
+   let op=RefreshAppOperation(context:c);op.verificationNow={now}
+   _=try await op.execute(parentProgress:nil)
+   let observation=op.installedProfileObservation
+   check("observation-partially-expired-extensions",observation?.extensionsObserved == true && observation?.mainExpired == false && observation?.extensionExpiredCount == 1)
+  }
+  do {
+   // The evidence bridge may only claim installed readback as authoritative.
+   let observation=V3InstalledProfileObservation.evaluate(inventory:[old],unreadable:0,mainSignedID:"app",extensionSignedIDs:[],teamID:"T",cachedExpiration:now.addingTimeInterval(5000),observedAt:now)
+   let cached=now.addingTimeInterval(5000)
+   let evidence=V3RefreshSelectionFailure.selectionEvidence(expected:1,actual:1,identity:"matched",cached:cached,observed:observation,at:now,certificate:"valid",preservation:"notApplicable")
+   let unavailable=V3RefreshSelectionFailure.selectionEvidence(expected:1,actual:1,identity:"matched",cached:cached,observed:nil,at:now,certificate:"valid",preservation:"notApplicable")
+   check("selection-evidence-binds-readback-observation",V3RefreshSelectionFailure.validSelectionEvidence(evidence) && evidence.contains("|authoritative=\(ISO8601DateFormatter().string(from:old.expirationDate))|") && evidence.contains("|source=readback|") && V3RefreshSelectionFailure.validSelectionEvidence(unavailable) && unavailable.contains("|authoritative=unavailable|") && unavailable.contains("|source=cachedOnly|"))
+  }
+  // The installed signed identity is authoritative for an extension record.
+  // Its cached original identifier may itself have been written from a
+  // resigned bundle, so it must not decide the logical target key.
+  do {
+   let c=setup(true)
+   c.dbBackgroundContext.app.resignedBundleIdentifier="app.T"
+   c.dbBackgroundContext.app.appExtensions[0].bundleIdentifier="app.T.ext"
+   c.dbBackgroundContext.app.appExtensions[0].resignedBundleIdentifier="app.T.ext"
+   let targetExtension=ALTApplication();targetExtension.bundleIdentifier="app.ext"
+   c.targetAppBundle?.appExtensions=[targetExtension]
+   let signedOld=profile(81,1000,"app.T"),signedFresh=profile(82,2000,"app.T")
+   let signedOldExt=profile(83,1000,"app.T.ext"),signedFreshExt=profile(84,2000,"app.T.ext")
+   for p in [signedOld,signedFresh,signedOldExt,signedFreshExt] { fixtureProfiles[p.data]=p }
+   c.provisioningProfiles=["app":signedFresh,"app.ext":signedFreshExt]
+   var reads=0
+   c.readInstalledProvisioningProfiles={ reads+=1; return reads==1 ? [signedOld.data,signedOldExt.data]:[signedFresh.data,signedFreshExt.data] }
+   _=try await RefreshAppOperation(context:c).execute(parentProgress:nil)
+   check("installed-extension-keyed-by-signed-identity",Injection.shared.count==2 && c.refreshVerification?.renewal == .extended)
+  }
+  do {
+   // A suffix that repeats the parent is part of the extension identity.
+   let c=setup(true)
+   c.dbBackgroundContext.app.resignedBundleIdentifier="app.T"
+   c.dbBackgroundContext.app.appExtensions[0].bundleIdentifier="app.T.app.ext"
+   c.dbBackgroundContext.app.appExtensions[0].resignedBundleIdentifier="app.T.app.ext"
+   let targetExtension=ALTApplication();targetExtension.bundleIdentifier="app.app.ext"
+   c.targetAppBundle?.appExtensions=[targetExtension]
+   let signedOld=profile(85,1000,"app.T"),signedFresh=profile(86,2000,"app.T")
+   let signedOldExt=profile(87,1000,"app.T.app.ext"),signedFreshExt=profile(88,2000,"app.T.app.ext")
+   for p in [signedOld,signedFresh,signedOldExt,signedFreshExt] { fixtureProfiles[p.data]=p }
+   c.provisioningProfiles=["app":signedFresh,"app.app.ext":signedFreshExt]
+   var reads=0
+   c.readInstalledProvisioningProfiles={ reads+=1; return reads==1 ? [signedOld.data,signedOldExt.data]:[signedFresh.data,signedFreshExt.data] }
+   _=try await RefreshAppOperation(context:c).execute(parentProgress:nil)
+   check("repeated-parent-suffix-preserved",Injection.shared.count==2 && c.refreshVerification?.renewal == .extended)
+  }
+  do {
+   // Two records for the same installed signed extension are not two extensions.
+   let c=setup(true)
+   c.dbBackgroundContext.app.resignedBundleIdentifier="app.T"
+   c.dbBackgroundContext.app.appExtensions[0].resignedBundleIdentifier="app.T.ext"
+   let duplicate=InstalledExtension();duplicate.bundleIdentifier="app.ext";duplicate.resignedBundleIdentifier="app.T.ext"
+   c.dbBackgroundContext.app.appExtensions.append(duplicate)
+   let targetExtension=ALTApplication();targetExtension.bundleIdentifier="app.ext"
+   c.targetAppBundle?.appExtensions=[targetExtension]
+   let signedFresh=profile(89,2000,"app.T"),signedFreshExt=profile(90,2000,"app.T.ext")
+   for p in [signedFresh,signedFreshExt] { fixtureProfiles[p.data]=p }
+   c.provisioningProfiles=["app":signedFresh,"app.ext":signedFreshExt]
+   var rejected=false
+   do { _=try await RefreshAppOperation(context:c).execute(parentProgress:nil) }
+   catch let failure as V3RefreshSelectionFailure {
+    rejected=failure.reason == .unexpectedProfileKeys && failure.selectionRejection == "installedExtensionMismatch" && Injection.shared.count==0
+   }
+   check("duplicate-installed-extension-identity-rejected",rejected)
   }
   let result=try JSONSerialization.data(withJSONObject:["schema":"refresh-truth-operation-v1","status":failed.isEmpty ? "PASS":"FAIL","cases":passed,"failed_cases":failed],options:[.sortedKeys])
   FileHandle.standardOutput.write(result + Data([10]))
