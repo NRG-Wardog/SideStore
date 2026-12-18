@@ -17192,6 +17192,12 @@ public struct CombinedFailure: Error, LocalizedError {
             case .reconcileDevice:
                 return "SideStore could not confirm the installation result."
             case .reloadStatus:
+                // Pre-dispatch evidence: no mutation was admitted or
+                // dispatched, so the installation never started and there is
+                // no saved result to confirm.
+                if installContext.retry == .notRequired && installContext.dispatched != true {
+                    return "SideStore did not start the installation, so no installation result exists to confirm."
+                }
                 return "SideStore finished the installation step but could not confirm the saved result."
             }
         }
@@ -17477,6 +17483,9 @@ public struct CombinedFailure: Error, LocalizedError {
             case .reconcileDevice:
                 return "Check whether the app is installed and whether its expiration changed before starting another attempt. Do not repeat the installation until its state is known."
             case .reloadStatus:
+                if installContext.retry == .notRequired && installContext.dispatched != true {
+                    return "Reload the installed app and its expiration. Nothing was installed, so review a new attempt only after that reload."
+                }
                 return "Reload the installed app and its expiration. Do not repeat the installation unless a new attempt is actually needed."
             }
         }
