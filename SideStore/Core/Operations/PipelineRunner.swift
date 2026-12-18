@@ -833,10 +833,29 @@ final class PipelineRunner: Sendable
 enum V3RefreshEarlyFailureBoundary {
     case readiness, preflight
 
+    // The readiness and preflight gates are shared by every pipeline. Their
+    // SourceStep names are refresh-owned, but the observation is not: an
+    // install that fails here has not reached its first pipeline step, and
+    // dropping the typed error leaves the device with an unattributed
+    // SS-INSTALL-C11. Keep the population homogeneous so a mixed batch is
+    // never attributed to one operation.
+    private static func eligible(_ operations: [AppOperation]) -> Bool {
+        guard !operations.isEmpty else { return false }
+        let allRefresh = operations.allSatisfy {
+            if case .refresh = $0 { return true }
+            return false
+        }
+        let allInstall = operations.allSatisfy {
+            switch $0 {
+            case .install, .update, .reinstall: return true
+            default: return false
+            }
+        }
+        return allRefresh || allInstall
+    }
+
     func preserving(_ error: Error, operations: [AppOperation]) -> Error {
-        guard !operations.isEmpty, operations.allSatisfy({
-            if case .refresh = $0 { return true }; return false
-        }) else { return error }
+        guard Self.eligible(operations) else { return error }
         if error is CancellationError || error is CombinedFailure { return error }
         let native = error as NSError
         if CombinedFailure.isURLCancellation(domain: native.domain, code: native.code) { return error }
