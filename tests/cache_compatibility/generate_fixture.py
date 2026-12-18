@@ -214,7 +214,7 @@ def project_reviewed_profile_transaction(text):
     assert digest(text.encode()) == receipt['before_sha256'], 'Changes outside exact profile transaction hunks'
     return text, True
 
-REVIEWED_PROGRESS_OWNER_DELTA_SHA256 = 'f3dbe3109c02e709ce4b37b04f0f2fdbf6ed4b20298396a7e288157af052a55b'
+REVIEWED_PROGRESS_OWNER_DELTA_SHA256 = '8ec9b6e75ca88a9ab49664797cee27f72886320c9728fd9c357117fcf6629f31'
 
 def project_reviewed_progress_owner(text):
     if 'V3_OWNED_OPERATION_PROGRESS_BEGIN' not in text:
