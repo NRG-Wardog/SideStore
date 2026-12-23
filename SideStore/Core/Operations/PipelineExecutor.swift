@@ -346,7 +346,15 @@ final class PipelineExecutor: @unchecked Sendable {
                 default: break
                 }
             }
+            // V3_REFRESH_SESSION_DATA_FAILURE_V1: keep the stage and source step,
+            // which drive retry scheduling and prove where the refresh stopped.
+            // Only the finite cause and type are added.
             var facts: [String: String] = [:]
+            var sessionDataCause: String?
+            if case .refresh = appOperation, let sessionData = v3RefreshSessionDataFailureContext(error) {
+                facts = sessionData
+                sessionDataCause = "anisetteDataUnavailable"
+            }
             if stage == "signing" {
                 facts["extension_count"] = String(context.targetAppBundle?.appExtensions.count ?? 0)
                 if context.isPreservationRefresh {
@@ -373,7 +381,8 @@ final class PipelineExecutor: @unchecked Sendable {
                     facts["refresh_failure_kind"] = "certificateVerificationUnavailable"
                 }
             }
-            throw lcStructuredSigningFailure(error, stage: stage, sourceStep: sourceStep, facts: facts)
+            throw lcStructuredSigningFailure(error, stage: stage, sourceStep: sourceStep, facts: facts,
+                                             safeCause: sessionDataCause)
         }
     }
     
@@ -643,13 +652,15 @@ func lcPortalSigningContext(teamID: String, generation: UInt64,
 }
 
 func lcStructuredSigningFailure(_ error: Error, stage: String, sourceStep: String?,
-                                facts: [String: String] = [:], portalResponse: Bool = false) -> NSError {
+                                facts: [String: String] = [:], portalResponse: Bool = false,
+                                safeCause: String? = nil) -> NSError {
     let native = error as NSError
     var info: [String: Any] = ["LCStructuredFailureStageV1": stage,
         NSUnderlyingErrorKey: native, NSLocalizedDescriptionKey: "SideStore could not complete this pipeline step."]
     if let sourceStep { info["LCStructuredFailureSourceV1"] = sourceStep }
     var context = facts
-    if stage == "signing" { info["LCStructuredFailureCauseV1"] = lcSafeSigningCause(error, portalResponse: portalResponse) }
+    if let safeCause { info["LCStructuredFailureCauseV1"] = safeCause }
+    else if stage == "signing" { info["LCStructuredFailureCauseV1"] = lcSafeSigningCause(error, portalResponse: portalResponse) }
     // Associated provider descriptions are not transport/stage evidence.
     // Reuse the wire boundary's existing typed-body guard for portal enums too.
     if error is DeveloperPortalError { context["typed_error"] = "sideSignDeveloperPortalError" }
