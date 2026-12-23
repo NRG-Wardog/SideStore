@@ -19805,7 +19805,7 @@ extension CombinedFailure.SafeCause {
         case .directRecoveryTargetMismatch: return "F66"
         case .directRecoveryModeInvalid: return "F67"
         case .directRecoveryPhaseNotEligible: return "F68"
-        case .anisetteDataUnavailable: return "F69"
+        case .anisetteDataUnavailable: return "F80"
         }
     }
 }
