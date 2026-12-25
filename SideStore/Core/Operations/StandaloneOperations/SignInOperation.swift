@@ -606,7 +606,9 @@ final class SignInOperation: BaseStandaloneOperation<StandaloneOperationContext,
             try await self.v3ResolveAnisetteRouteAfterCredentials()
             
             do {
-                let (account, session) = try await self.signInReplacingRefusedIdentities(appleID: appleID, password: password)
+                let (account, session) = try await self.replacingRefusedIdentities {
+                    try await self.signIn(appleID: appleID, password: password)
+                }
                 self.debugLog("[SignInOperation] authenticationLoop: signIn succeeded.")
                 
                 await handler.handleSignInResult(.success((account, session)))
@@ -694,7 +696,9 @@ final class SignInOperation: BaseStandaloneOperation<StandaloneOperationContext,
                     group.addTask {
                         try await V3DiagnosticProviderRoute.$current.withValue(provider) {
                             guard !self.isCancelled, !Task.isCancelled else { throw CancellationError() }
-                            let result = try await self.signInReplacingRefusedIdentities(appleID: appleID, password: password)
+                            let result = try await self.replacingRefusedIdentities {
+                                try await self.signIn(appleID: appleID, password: password)
+                            }
                             return V3DiagnosticSignInValue(account: result.0, session: result.1)
                         }
                     }
@@ -828,18 +832,18 @@ final class SignInOperation: BaseStandaloneOperation<StandaloneOperationContext,
     // V3_REMOTE_IDENTITY_RETRY_V1: see V3RemoteIdentityRetryBudget. Only a sign-in the person
     // started, only on Remote Mac, and only on Apple's own -29004 reply to the opening request,
     // while no password proof has been sent. Every other outcome ends the attempt as before.
-    private func signInReplacingRefusedIdentities(appleID: String, password: String) async throws
+    private func replacingRefusedIdentities(_ attempt: () async throws -> (ALTAccount, ALTAppleAPISession)) async throws
         -> (ALTAccount, ALTAppleAPISession) {
         guard v3RequireInteractiveCredentials, v3ReauthenticateAppleID == nil, !v3ForceProvisioningRetry,
               v3RemoteContextSnapshot() != nil else {
-            return try await signIn(appleID: appleID, password: password)
+            return try await attempt()
         }
         var budget = V3RemoteIdentityRetryBudget(startedAt: ProcessInfo.processInfo.systemUptime)
         while true {
             let opening = GrandSlamOpeningRecord()
             do {
                 return try await GrandSlamOpeningRecord.$current.withValue(opening) {
-                    try await self.signIn(appleID: appleID, password: password)
+                    try await attempt()
                 }
             } catch {
                 guard opening.identityRefusedBeforeProof, v3ClassifyAuthError(error)?.rawValue == "anisetteIdentityRefused",
