@@ -14022,18 +14022,17 @@ final class V3OperationCenter {
             return terminalReply(id: id)
         }
         do {
-            let admission: V3RemoteRequestAdmission? = try localOnly ? nil : V3RemoteRequestLeases.capture(id: id)
-            if let admission {
+            let work: (driver: V3OpDriver, admission: V3RemoteRequestAdmission?)
+            if localOnly {
+                work = (try await makeDriver(id: id, kind: kind, target: target), nil)
+            } else {
+                let admission = try V3RemoteRequestLeases.capture(id: id)
                 guard admission.stamp == identityAtRequest, AuthManager.shared.authenticationSnapshot == credentials else {
                     throw V3RemoteIdentityError.stateChanged
                 }
-            }
-            let driver: V3OpDriver
-            if let admission {
-                driver = try await admission.withScope { try await makeDriver(id: id, kind: kind, target: target) }
+                let driver = try await admission.withScope { try await makeDriver(id: id, kind: kind, target: target) }
                 try admission.check()
-            } else {
-                driver = try await makeDriver(id: id, kind: kind, target: target)
+                work = (driver, admission)
             }
             sessions[id]?.preparation.finish()
             guard sessions[id]?.terminal.isEmpty == true, mutationRegistry.activeID == id else {
@@ -14046,7 +14045,7 @@ final class V3OperationCenter {
                 mutationRegistry.finish(id)
                 return terminalReply(id: id)
             }
-            sessions[id]?.task = Task { @MainActor in await self.drive(id: id, driver: driver, admission: admission) }
+            sessions[id]?.task = Task { @MainActor in await self.drive(id: id, driver: work.driver, admission: work.admission) }
             sessions[id]?.watchdog = Task { @MainActor in
                 let interval = deadline.timeIntervalSinceNow
                 if interval > 0 { try? await Task.sleep(nanoseconds: UInt64(interval * 1_000_000_000)) }
