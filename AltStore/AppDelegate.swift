@@ -3986,6 +3986,7 @@ enum V3IssueAction: String, Equatable, CaseIterable {
     case reloadStatus
     case openCertificates
     case openAccount
+    case openAnisetteServers
     case showPairingSetup
     case openConnectionCheck
     case chooseIPA
@@ -4000,6 +4001,7 @@ enum V3IssueAction: String, Equatable, CaseIterable {
         case .reloadStatus: return "Reload Status"
         case .openCertificates: return "Open Certificates"
         case .openAccount: return "Open Account & Signing"
+        case .openAnisetteServers: return "Open Anisette Servers"
         case .showPairingSetup: return "Show Pairing Setup"
         case .openConnectionCheck: return "Open Connection Settings"
         case .chooseIPA: return "Choose IPA Again"
@@ -4014,6 +4016,7 @@ enum V3IssueAction: String, Equatable, CaseIterable {
         switch self {
         case .openCertificates: return "certificates"
         case .openAccount: return "signIn"
+        case .openAnisetteServers: return "anisette"
         case .showPairingSetup: return "pairing"
         case .openConnectionCheck: return "connection"
         case .chooseIPA: return "ipa"
@@ -4117,7 +4120,8 @@ struct V3UserFacingIssue: Equatable {
     /// numeric code or by the mere fact that a request failed.
     static func make(operation: String, stage: String, code: String,
                      safeCause: String?, sourceStep: String?, retryable: Bool?,
-                     whatHappened: String, whatToDo: String, technicalDetails: String) -> V3UserFacingIssue {
+                     whatHappened: String, whatToDo: String, technicalDetails: String,
+                     typedError: String? = nil) -> V3UserFacingIssue {
         let anisetteNetworkFailure = operation.lowercased().hasPrefix("anisette") &&
             [CombinedFailure.SafeCause.networkConnectionLost.rawValue,
              CombinedFailure.SafeCause.networkTimedOut.rawValue,
@@ -4129,6 +4133,9 @@ struct V3UserFacingIssue: Equatable {
             // upstream caller labels the boundary as `.network`. Do not let
             // the generic stage fallback send it to LocalDevVPN settings.
             if anisetteNetworkFailure || anisetteServerUnavailable { return nil }
+            // V3_REMOTE_REPROVISION_ROUTE_V1: signing in again with a rejected
+            // identity fails the same way, so open the screen that resets it.
+            if typedError == "anisetteRemoteReprovisionRequired" { return "anisette" }
             if safeCause == CombinedFailure.SafeCause.pairingRequired.rawValue ||
                safeCause == CombinedFailure.SafeCause.invalidPairingFile.rawValue { return "pairing" }
             // A refresh-readiness failure stopped before any mutation; the
@@ -4210,6 +4217,7 @@ struct V3UserFacingIssue: Equatable {
                 if stage == CombinedFailure.Stage.serviceReadiness.rawValue { return .openSources }
                 return .retrySource
             case "setup": return .openSetup
+            case "anisette": return .openAnisetteServers
             // Reloading a snapshot does not retry the failed mutation. Send the
             // user to the connection settings that can resolve this evidence.
             case "connection": return .openConnectionCheck
@@ -4251,7 +4259,8 @@ struct V3UserFacingIssue: Equatable {
         make(operation: failure.operation, stage: failure.stage.rawValue, code: failure.code.rawValue,
              safeCause: failure.safeCause?.rawValue, sourceStep: failure.sourceStep?.rawValue,
              retryable: failure.retryable, whatHappened: failure.safeMessage,
-             whatToDo: failure.recovery, technicalDetails: failure.technicalDetails)
+             whatToDo: failure.recovery, technicalDetails: failure.technicalDetails,
+             typedError: failure.signingContext["typed_error"])
     }
 
     /// One-line summary, kept short enough for a copyable alert body.
@@ -5145,8 +5154,15 @@ struct V3OperationFailureDetails {
     // V3_INSTALL_EVIDENCE_WIRE_V1: bounded install boundary and mutation
     // lifecycle, decoded from the service reply.
     let installContext: V3InstallEvidence?
+    // V3_REMOTE_ANISETTE_ACTION_V1: an Anisette server failure is not a missing
+    // account step. Its own recovery is the recommended action.
+    let providerRecovery: String?
+    let identityRejected: Bool
 
     init(_ failure: CombinedFailure) {
+        let typedError = failure.signingContext["typed_error"]
+        providerRecovery = typedError?.hasPrefix("anisetteRemote") == true ? failure.recovery : nil
+        identityRejected = typedError == "anisetteRemoteReprovisionRequired"
         operation = failure.operation
         stage = failure.stage.rawValue
         code = failure.code.rawValue
@@ -5193,6 +5209,7 @@ struct V3OperationFailureDetails {
         // A readiness failure stopped before any mutation; the prerequisite must
         // be fixed first, and retrying blindly cannot help.
         if readinessKind != nil { return .prerequisite }
+        if identityRejected { return .prerequisite }
         if stage == CombinedFailure.Stage.authentication.rawValue ||
            stage == CombinedFailure.Stage.filePreparation.rawValue ||
            safeCause == CombinedFailure.SafeCause.certificateUnavailable.rawValue ||
@@ -5217,6 +5234,7 @@ struct V3OperationFailureDetails {
         }
         if safeCause == CombinedFailure.SafeCause.pairingRequired.rawValue ||
            safeCause == CombinedFailure.SafeCause.invalidPairingFile.rawValue { return "pairing" }
+        if identityRejected { return "anisette" }
         if safeCause == CombinedFailure.SafeCause.authResponseCapacityUnavailable.rawValue { return "signIn" }
         if stage == CombinedFailure.Stage.authentication.rawValue { return "signIn" }
         if stage == CombinedFailure.Stage.filePreparation.rawValue { return "ipa" }
@@ -5251,6 +5269,7 @@ struct V3OperationFailureDetails {
     var recoveryActionTitle: String? {
         switch recoveryDestination {
         case "signIn": return "Open Account & Signing"
+        case "anisette": return "Open Anisette Servers"
         case "ipa": return "Choose IPA Again"
         case "certificates": return "Open Certificates"
         case "connection": return "Open Connection Settings"
@@ -5331,7 +5350,8 @@ struct V3OperationFailureDetails {
         default: break
         }
         switch recoveryDestination {
-        case "signIn": return "Open Account & Signing and complete the required account step."
+        case "signIn": return providerRecovery ?? "Open Account & Signing and complete the required account step."
+        case "anisette": return providerRecovery ?? whatToDo
         case "ipa": return "Choose the IPA again so SideStore can stage a fresh copy."
         case "certificates": return "Open Certificates and review the active certificate and provisioning profile."
         case "setup": return "Open Health Check / Connection and restore the required connection."
@@ -11981,6 +12001,9 @@ func v3AccountOperationFailure(_ error: Error, step: CombinedFailure.SourceStep)
         case .stateChanged: acquisitionFailure = .remoteStateChanged
         case .invalidResponse: acquisitionFailure = .remoteInvalidResponse
         case .resyncUnavailable: acquisitionFailure = .remoteResyncUnavailable
+        case .reprovisionRequired:
+            acquisitionFailure = .remoteReprovisionRequired
+            serverCode = -45061
         case .httpStatus(let status):
             acquisitionFailure = .remoteHTTPStatus
             if (100...599).contains(status) { httpStatus = status }
@@ -13986,7 +14009,11 @@ final class V3OperationCenter {
         if kind == "installSharedIPA" { sessions[id]?.ipaToken = target }
         let identityAtRequest = AuthManager.shared.v3IdentityStamp
         let credentials = AuthManager.shared.authenticationSnapshot
-        guard V3AuthIdentityBindingPolicy.hasTokenBackedRoute(
+        // V3_LOCAL_LIBRARY_REMOVAL_ADMISSION_V1: "remove" only edits the local
+        // library, so no account session or sign-in route is required for it.
+        // Every other kind keeps the full account admission below.
+        let localOnly = kind == "remove"
+        guard localOnly || V3AuthIdentityBindingPolicy.hasTokenBackedRoute(
             credentialRoutePresent: credentials?.isAuthenticated == true,
             dsid: credentials?.appleIDAdsid, xcodeToken: credentials?.appleIDXcodeToken) else {
             sessions[id]?.preparation.finish()
@@ -13995,12 +14022,19 @@ final class V3OperationCenter {
             return terminalReply(id: id)
         }
         do {
-            let admission = try V3RemoteRequestLeases.capture(id: id)
-            guard admission.stamp == identityAtRequest, AuthManager.shared.authenticationSnapshot == credentials else {
-                throw V3RemoteIdentityError.stateChanged
+            let admission: V3RemoteRequestAdmission? = try localOnly ? nil : V3RemoteRequestLeases.capture(id: id)
+            if let admission {
+                guard admission.stamp == identityAtRequest, AuthManager.shared.authenticationSnapshot == credentials else {
+                    throw V3RemoteIdentityError.stateChanged
+                }
             }
-            let driver = try await admission.withScope { try await makeDriver(id: id, kind: kind, target: target) }
-            try admission.check()
+            let driver: V3OpDriver
+            if let admission {
+                driver = try await admission.withScope { try await makeDriver(id: id, kind: kind, target: target) }
+                try admission.check()
+            } else {
+                driver = try await makeDriver(id: id, kind: kind, target: target)
+            }
             sessions[id]?.preparation.finish()
             guard sessions[id]?.terminal.isEmpty == true, mutationRegistry.activeID == id else {
                 cleanupTemporaryIPA(id: id)
@@ -14038,11 +14072,15 @@ final class V3OperationCenter {
                 "phaseLabel": V3OperationPhase.working.label]
     }
 
-    private func drive(id: String, driver: V3OpDriver, admission: V3RemoteRequestAdmission) async {
-        defer { admission.close() }
+    private func drive(id: String, driver: V3OpDriver, admission: V3RemoteRequestAdmission?) async {
+        defer { admission?.close() }
         let terminal: [String: Any]
         do {
-            try await admission.withScope { try await driver.run() }
+            if let admission {
+                try await admission.withScope { try await driver.run() }
+            } else {
+                try await driver.run()
+            }
             terminal = ["state": "completed"]
         } catch {
             if error is CancellationError {
@@ -14509,10 +14547,16 @@ final class V3OperationCenter {
                 try await self.single(id: id, operation: operation, handler: handler, context: baseContext)
             }
         case "remove":
-            let app: InstalledApp = try v3Resolve(target)
-            guard app.bundleIdentifier != StoreApp.altstoreAppID else { throw V3SideStoreServiceError.unsupported }
+            // An entry that no longer exists is not an error: removing it again succeeds.
+            guard let url = URL(string: target),
+                  let objectID = DatabaseManager.shared.persistentContainer.persistentStoreCoordinator
+                    .managedObjectID(forURIRepresentation: url),
+                  objectID.entity.name == "InstalledApp" else { throw V3SideStoreServiceError.notFound }
+            if let app = try? DatabaseManager.shared.viewContext.existingObject(with: objectID) as? InstalledApp,
+               app.bundleIdentifier == StoreApp.altstoreAppID { throw V3SideStoreServiceError.unsupported }
             return V3OpDriver(kind: kind) {
-                try await self.single(id: id, operation: .removeApp(app), handler: handler, context: baseContext)
+                try await self.removeFromLibrary(id: id, objectID: objectID, handler: handler,
+                                                 context: baseContext)
             }
         default:
             throw V3SideStoreServiceError.invalidRequest
@@ -14548,6 +14592,18 @@ final class V3OperationCenter {
                 if let cancel = V3SideStoreService.shared.cancellations[id] { cancel() }
             }
         })
+    }
+
+    private func removeFromLibrary(id: String, objectID: NSManagedObjectID,
+                                   handler: V3HeadlessPipelineHandler,
+                                   context: StandaloneOperationContext) async throws {
+        let group = RefreshGroup(context: context)
+        guard var session = sessions[id], session.terminal.isEmpty,
+              !session.terminal.isCancellationRequested else { throw CancellationError() }
+        session.group = group
+        sessions[id] = session
+        V3SideStoreService.shared.cancellations[id] = { group.cancel(); group.progress.cancel() }
+        try await AppManager.shared.pipelineRunner.removeFromLibrary(objectID, handler: handler, group: group)
     }
 
     private func isDeleteCancellationError(_ error: Error) -> Bool {
@@ -15522,6 +15578,7 @@ enum V3BackendCommands {
         let servers = await AnisetteServersManager.shared.loadLocalServers()
         anisette["servers"] = servers.count
         anisette["active"] = await AnisetteServersManager.shared.getActiveServerURLs()
+        anisette["signInRoute"] = signInAnisetteRoute()
         return ["account": account, "team": team?.name ?? "No active team",
                 "activeAccountPresent": activeAccount != nil,
                 "activeTeamPresent": team != nil,
@@ -15531,6 +15588,20 @@ enum V3BackendCommands {
                 "sidesign": ["configured": SideSignConfigManager.shared.hasConfigFile()],
                 "service": ["ready": DatabaseManager.shared.isStarted],
                 "certificateState": await certificateState()].merging(hostSigning) { _, local in local }
+    }
+
+    // V3_HEALTH_ANISETTE_ROUTE_V1: which Anisette source refresh would use,
+    // read from local records with the refresh admission rule. The server is not
+    // contacted and nothing changes, so a saved identity is not proof it works.
+    static func signInAnisetteRoute() -> String {
+        do {
+            if try V3RemoteIdentityContinuity.admittedRecord() != nil { return "remoteSaved" }
+            return try Keychain.shared.remoteIdentityRouteMarker()?.mode == .local ? "onDevice" : "notSetUp"
+        } catch V3RemoteIdentityError.manualSignInRequired {
+            return "signInRequired"
+        } catch {
+            return "unavailable"
+        }
     }
 
     // Facts about the certificate the refresh/signing pipeline actually uses
@@ -19197,6 +19268,7 @@ struct V3AccountOperationError: Error, LocalizedError {
         case remoteInvalidResponse = "anisetteRemoteInvalidResponse"
         case remoteResyncUnavailable = "anisetteRemoteResyncUnavailable"
         case remoteHTTPStatus = "anisetteRemoteHTTPStatus"
+        case remoteReprovisionRequired = "anisetteRemoteReprovisionRequired"
     }
     enum AuthResponseMIME: String { case html, xmlOrPlist, json, other, unavailable }
     enum AuthResponseShape: String {
@@ -19279,6 +19351,7 @@ struct V3AccountOperationError: Error, LocalizedError {
         switch failure {
         case .remoteInvalidState: return "The saved Remote Mac identity is invalid. It was not replaced."
         case .remoteProfileMismatch: return "The Remote Mac Anisette server no longer offers a supported Mac profile."
+        case .remoteReprovisionRequired: return "The Anisette server no longer accepts the identity saved on this iPhone."
         case .remoteConsentRequired, .remoteInvalidProvider, .remoteStateChanged, .remoteInvalidResponse,
              .remoteResyncUnavailable, .remoteHTTPStatus:
             return "SideStore could not get Anisette data from the Remote Mac server."
@@ -19289,6 +19362,11 @@ struct V3AccountOperationError: Error, LocalizedError {
     }
     static func remoteAnisetteRecovery(_ typed: String?) -> String? {
         guard remoteAnisetteMessage(typed) != nil else { return nil }
+        // V3_REMOTE_REPROVISION_RECOVERY_V1: a rejected identity is never retried
+        // successfully, so waiting or checking the connection is not offered.
+        if typed == AcquisitionFailure.remoteReprovisionRequired.rawValue {
+            return "Open Anisette Servers, tap Reset Remote Mac Identity, then sign out and sign in again. Your certificates and pairing file are kept."
+        }
         return "Check the connection and try again later. If it keeps failing, reset the Remote Mac identity on the Anisette Servers screen, then sign out and sign in again. Your certificates and pairing file are kept."
     }
     var errorDescription: String? { "An account operation failed; review the safe diagnostics." }
@@ -19659,6 +19737,7 @@ extension CombinedFailure {
         case "anisetteRemoteInvalidResponse": return "T52"
         case "anisetteRemoteResyncUnavailable": return "T53"
         case "anisetteRemoteHTTPStatus": return "T54"
+        case "anisetteRemoteReprovisionRequired": return "T55"
         default: return nil
         }
     }
