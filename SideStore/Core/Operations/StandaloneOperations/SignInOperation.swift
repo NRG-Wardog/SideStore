@@ -695,11 +695,11 @@ final class SignInOperation: BaseStandaloneOperation<StandaloneOperationContext,
                 let result = try await withThrowingTaskGroup(of: V3DiagnosticSignInValue.self) { group in
                     group.addTask {
                         try await V3DiagnosticProviderRoute.$current.withValue(provider) {
-                            guard !self.isCancelled, !Task.isCancelled else { throw CancellationError() }
-                            let result = try await self.replacingRefusedIdentities {
-                                try await self.signIn(appleID: appleID, password: password)
+                            try await self.replacingRefusedIdentities {
+                                guard !self.isCancelled, !Task.isCancelled else { throw CancellationError() }
+                                let result = try await self.signIn(appleID: appleID, password: password)
+                                return V3DiagnosticSignInValue(account: result.0, session: result.1)
                             }
-                            return V3DiagnosticSignInValue(account: result.0, session: result.1)
                         }
                     }
                     group.addTask {
@@ -832,8 +832,7 @@ final class SignInOperation: BaseStandaloneOperation<StandaloneOperationContext,
     // V3_REMOTE_IDENTITY_RETRY_V1: see V3RemoteIdentityRetryBudget. Only a sign-in the person
     // started, only on Remote Mac, and only on Apple's own -29004 reply to the opening request,
     // while no password proof has been sent. Every other outcome ends the attempt as before.
-    private func replacingRefusedIdentities(_ attempt: () async throws -> (ALTAccount, ALTAppleAPISession)) async throws
-        -> (ALTAccount, ALTAppleAPISession) {
+    private func replacingRefusedIdentities<Value>(_ attempt: () async throws -> Value) async throws -> Value {
         guard v3RequireInteractiveCredentials, v3ReauthenticateAppleID == nil, !v3ForceProvisioningRetry,
               v3RemoteContextSnapshot() != nil else {
             return try await attempt()
