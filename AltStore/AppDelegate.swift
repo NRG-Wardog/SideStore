@@ -5198,6 +5198,10 @@ struct V3OperationFailureDetails {
         // A dispatched mutation whose outcome is not proven must reconcile
         // against authoritative state before any retry.
         if requiresReconciliation { return .blocked }
+        // Nothing reached the device, and Retry connects the VPN first.
+        if installContext?.retry == .notRequired, ["noVPN", "invalidVPN"].contains(readinessKind ?? "") {
+            return .allowed
+        }
         if let installContext {
             switch installContext.recovery {
             case .checkConnection, .rebuildPackage, .reviewProvisioning, .reviewSigning:
@@ -5281,7 +5285,7 @@ struct V3OperationFailureDetails {
 
     var recommendedAction: String {
         switch readinessKind {
-        case "noVPN": return "LocalDevVPN is not connected. Connect the VPN before refreshing."
+        case "noVPN": return "LocalDevVPN is not connected. Turn it on, then try again."
         case "invalidVPN": return "Check the LocalDevVPN connection and its SideStore peer configuration, then retry."
         case "noDevice": return "The device connection is not ready. Check the pairing and LocalDevVPN, then retry."
         default: break
@@ -12102,8 +12106,8 @@ func v3CaptureAuthFailure(_ error: Error, operation: String,
         signingContext: context, launchContext: failure.launchContext)
 }
 
-// V3_REFRESH_SESSION_DATA_FAILURE_V1: a refresh acquires its Apple session inside
-// signing steps. An Anisette failure there must keep its finite type instead of
+// V3_REFRESH_SESSION_DATA_FAILURE_V1: a refresh or install acquires its Apple session
+// inside signing steps. An Anisette failure there must keep its finite type instead of
 // becoming an unknown signing cause. Returns nil for every other error; saved
 // remote-identity errors are already classified by CombinedFailure.capture.
 func v3RefreshSessionDataFailureContext(_ error: Error) -> [String: String]? {
@@ -16604,7 +16608,7 @@ public struct CombinedFailure: Error, LocalizedError {
         if !(selectionScope || preservationScope) || !Self.preservationRefreshPreconditions.contains(context["local_precondition"] ?? "") {
             context.removeValue(forKey: "signing_certificate_source")
         }
-        if normalized != "refresh" || stage != .command || code != .failed || sourceStep != .refreshReadiness {
+        if !["refresh", "install", "update"].contains(normalized) || stage != .command || code != .failed || sourceStep != .refreshReadiness {
             context.removeValue(forKey: "refresh_readiness_reason")
         }
         // The real signing NSError wrapper records unknownSigningCause even for
@@ -17032,6 +17036,17 @@ public struct CombinedFailure: Error, LocalizedError {
               ["noVPN", "invalidVPN"].contains(kind) else { return nil }
         return kind
     }
+    // V3_INSTALL_VPN_READINESS_V1: the same finite observation as a refresh. The
+    // install stopped before its first step, so the missing VPN is the message.
+    private var installReadinessVPNMessage: String? {
+        guard ["install", "update"].contains(operation), code == .failed, sourceStep == .refreshReadiness,
+              safeCause == nil else { return nil }
+        switch signingContext["refresh_failure_kind"] {
+        case "noVPN": return "SideStore could not find a usable local VPN connection, so the installation did not start."
+        case "invalidVPN": return "SideStore could not validate the local VPN connection, so the installation did not start."
+        default: return nil
+        }
+    }
     private var localDevVPNActivationMessage: String? {
         guard operation == "refresh", stage == .network,
               safeCause == .localDevVPNUnavailable else { return nil }
@@ -17204,6 +17219,7 @@ public struct CombinedFailure: Error, LocalizedError {
         if let activation = localDevVPNActivationMessage { return activation }
         if code == .timedOut { return "SideStore could not \(timeoutAction) in time while \(timeoutContext)." }
         if let local = localRefreshMessage { return local }
+        if let missingVPN = installReadinessVPNMessage { return missingVPN }
         if let safeCause {            switch safeCause {
             case .databaseLayoutBlocked, .databaseLayoutConflict, .databaseAppGroupUnavailable, .databasePersistenceFailed, .databaseStartupFailed, .databaseHostBundleUnavailable, .databaseHostProfileUnavailable, .databaseModelUnrecognized, .databaseMigrationPathUnavailable, .databaseMigrationFailed, .databaseSaveFailed:
                 break

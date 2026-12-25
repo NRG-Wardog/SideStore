@@ -347,11 +347,12 @@ final class PipelineExecutor: @unchecked Sendable {
                 }
             }
             // V3_REFRESH_SESSION_DATA_FAILURE_V1: keep the stage and source step,
-            // which drive retry scheduling and prove where the refresh stopped.
-            // Only the finite cause and type are added.
+            // which drive retry scheduling and prove where the pipeline stopped.
+            // Only the finite cause and type are added. An install acquires the
+            // same Apple session, so it names the same Anisette failure.
             var facts: [String: String] = [:]
             var sessionDataCause: String?
-            if case .refresh = appOperation, let sessionData = v3RefreshSessionDataFailureContext(error) {
+            if let sessionData = v3RefreshSessionDataFailureContext(error) {
                 facts = sessionData
                 sessionDataCause = "anisetteDataUnavailable"
             }
