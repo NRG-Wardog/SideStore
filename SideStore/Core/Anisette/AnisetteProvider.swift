@@ -108,6 +108,7 @@ struct V3RemoteIdentityHandoff: Sendable, CustomStringConvertible, CustomDebugSt
     let identityID: String
     let state: ILoaderRemoteState
     let routeMarker: Data
+    var rotatesRefused = false
 }
 
 // A manual attempt may advance only its own synchronous verified credential/session transitions.
@@ -157,19 +158,43 @@ final class V3RemoteAttemptAuthorization: @unchecked Sendable {
     }
 }
 
+// V3_REMOTE_IDENTITY_RETRY_V1
+// Owner decision, 2026-12-25. Apple refuses most new Remote Mac identities at the
+// opening sign-in request (-29004), before it looks at the account, and never changes
+// its answer for one identity. A sign-in the person started therefore tries the next
+// new identity by itself. The bounds are fixed: about 3 to 4 seconds each, one after
+// the other, on the same server.
+struct V3RemoteIdentityRetryBudget {
+    static let maximumIdentities = 20
+    static let maximumDuration: TimeInterval = 180
+    private(set) var identities = 1
+    private let startedAt: TimeInterval
+    init(startedAt: TimeInterval) { self.startedAt = startedAt }
+    mutating func admitAnother(at now: TimeInterval) -> Bool {
+        guard identities < Self.maximumIdentities, now.isFinite, now >= startedAt,
+              now - startedAt < Self.maximumDuration else { return false }
+        identities += 1
+        return true
+    }
+}
+
 final class V3RemoteAnisetteAttempt: @unchecked Sendable {
     let previous: V3RemoteIdentityRecord?
     let identityID: String
     let context: ILoaderRemoteAuthenticationContext
     let authorization: V3RemoteAttemptAuthorization?
     private let registrationID: String?
-    init(record: V3RemoteIdentityRecord?, mayProvision: Bool = true,
+    private let mayProvision: Bool
+    private let rotatesRefused: Bool
+    init(record: V3RemoteIdentityRecord?, mayProvision: Bool = true, rotatingRefused: Bool = false,
          authorization: V3RemoteAttemptAuthorization? = nil,
          isAuthorized: @escaping @Sendable () -> Bool = { true }) throws {
         try record?.validated()
-        previous = record; identityID = record?.identityID ?? UUID().uuidString
+        let reused = rotatingRefused ? nil : record
+        previous = record; identityID = reused?.identityID ?? UUID().uuidString
         self.authorization = authorization
-        let source = ILoaderAttemptAnisetteSource(record: record, mayProvision: mayProvision)
+        self.mayProvision = mayProvision; rotatesRefused = rotatingRefused && record != nil
+        let source = ILoaderAttemptAnisetteSource(record: reused, mayProvision: mayProvision)
         context = ILoaderRemoteAuthenticationContext(endpoint: .macJkcoxson,
             canceller: { source.invalidate() },
             isAuthorized: { (authorization?.isAuthorized() ?? true) && isAuthorized() },
@@ -184,7 +209,19 @@ final class V3RemoteAnisetteAttempt: @unchecked Sendable {
         guard let authorization else { throw V3RemoteIdentityError.stateChanged }
         let marker = try authorization.handoffRoute()
         try context.checkActive()
-        return V3RemoteIdentityHandoff(previous: previous, identityID: identityID, state: state, routeMarker: marker)
+        return V3RemoteIdentityHandoff(previous: previous, identityID: identityID, state: state, routeMarker: marker,
+                                       rotatesRefused: rotatesRefused)
+    }
+    // The refused identity ends here. Nothing saved changes: a saved identity is replaced
+    // only when the new one has completed this sign-in. The account authorization captured
+    // at the start stays in force, so any other account change still revokes the attempt.
+    // Refresh and continuation attempts may not provision and cannot come this way.
+    func withNewIdentity() throws -> V3RemoteAnisetteAttempt {
+        guard mayProvision, let authorization else { throw V3RemoteIdentityError.manualSignInRequired }
+        try context.checkActive()
+        let next = try V3RemoteAnisetteAttempt(record: previous, rotatingRefused: true, authorization: authorization)
+        context.invalidate()
+        return next
     }
 }
 
@@ -234,7 +271,7 @@ enum V3RemoteIdentityContinuity {
             endpoint: handoff.state.profile.endpoint.rawValue, identity: handoff.state.identity,
             adiPB: blob, routeBinding: try binding(credentials))
         try Keychain.shared.commitRemoteIdentity(record, replacing: handoff.previous, credentials: credentials,
-            expectedRoute: handoff.routeMarker)
+            expectedRoute: handoff.routeMarker, rotatingRefused: handoff.rotatesRefused)
     }
     static func resetExplicitly() throws {
         AuthManager.shared.v3BeginIdentityTransition()

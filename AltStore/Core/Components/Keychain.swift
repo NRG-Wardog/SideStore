@@ -2097,11 +2097,17 @@ enum V3RemoteIdentityRecordIO {
         return record
     }
     static func write(_ record: V3RemoteIdentityRecord, replacing old: V3RemoteIdentityRecord?,
+                      rotatingRefused: Bool = false,
                       load: () throws -> Data?, save: (Data) throws -> Void) throws {
         try record.validated()
         guard try read(load: load) == old else { throw V3RemoteIdentityError.stateChanged }
-        // Updating account authorization never rotates the installation identity.
-        if let old {
+        // Updating account authorization never rotates the installation identity. The one
+        // exception is V3_REMOTE_IDENTITY_RETRY_V1: Apple refused the saved identity in this
+        // sign-in, and a new one has just completed it.
+        if let old, rotatingRefused {
+            guard old.identityID != record.identityID, old.identity != record.identity,
+                  old.endpoint == record.endpoint else { throw V3RemoteIdentityError.stateChanged }
+        } else if let old {
             guard old.identityID == record.identityID, old.endpoint == record.endpoint,
                   old.identity == record.identity, old.adiPB == record.adiPB else {
                 throw V3RemoteIdentityError.stateChanged
@@ -2192,6 +2198,7 @@ fileprivate extension LCEmbeddedSharedKeychain {
     }
     static func commitRemoteIdentity(_ next: V3RemoteIdentityRecord, replacing old: V3RemoteIdentityRecord?,
                                      credentials: LCEmbeddedAuthenticationSnapshot, expectedRoute: Data,
+                                     rotatingRefused: Bool = false,
                                      client: KeychainAccess.Keychain) throws {
         try withSharedTransaction {
             guard let values = try authenticationValuesLocked(client) else {
@@ -2211,7 +2218,7 @@ fileprivate extension LCEmbeddedSharedKeychain {
             guard marker.binding == expectedBinding, marker.mode == .pendingRemote || marker.mode == .readyRemote else {
                 throw V3RemoteIdentityError.stateChanged
             }
-            try V3RemoteIdentityRecordIO.write(next, replacing: old,
+            try V3RemoteIdentityRecordIO.write(next, replacing: old, rotatingRefused: rotatingRefused,
                 load: { try remote.getData(remoteIdentityKey) }, save: { try remote.set($0, key: remoteIdentityKey) })
             try setRemoteRouteLocked(try V3RemoteRouteMarker(mode: .readyRemote, binding: expectedBinding,
                 generation: marker.generation).encoded, remote: remote)
@@ -2237,10 +2244,11 @@ extension Keychain {
         try LCEmbeddedSharedKeychain.remoteIdentityRecord()
     }
     func commitRemoteIdentity(_ next: V3RemoteIdentityRecord, replacing old: V3RemoteIdentityRecord?,
-                              credentials: LCEmbeddedAuthenticationSnapshot, expectedRoute: Data) throws {
+                              credentials: LCEmbeddedAuthenticationSnapshot, expectedRoute: Data,
+                              rotatingRefused: Bool = false) throws {
         try LCEmbeddedSharedKeychain.checkedRemoteStorage {
             try LCEmbeddedSharedKeychain.commitRemoteIdentity(next, replacing: old, credentials: credentials,
-                expectedRoute: expectedRoute, client: keychain)
+                expectedRoute: expectedRoute, rotatingRefused: rotatingRefused, client: keychain)
         }
     }
     func remoteIdentityRouteBytes() throws -> Data? { try LCEmbeddedSharedKeychain.remoteRouteBytes() }

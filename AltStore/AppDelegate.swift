@@ -6742,7 +6742,7 @@ enum V3AuthTerminalFailureActionPolicy {
         case .beginNewSignIn(_) where kind == "signInRefusedBeforePassword":
             return "Check the Apple ID address for a typo, then start one new sign-in. If the address is right, do not keep trying: a new password or more attempts will not help and can lock the account."
         case .beginNewSignIn(_) where kind == "anisetteIdentityRefused":
-            return "Trying again with the same identity gives the same answer. Choose the other Anisette option, or reset the Remote Mac identity on the Anisette Servers screen, then start one new sign-in. Apple can refuse a new identity too."
+            return "Your password is not the problem and nothing needs to be reset. Wait a few minutes, then start a new sign-in with Remote Mac. The app then tries several times by itself."
         case .beginNewSignIn(_) where kind == "invalidCode":
             return "This sign-in attempt ended. Start a new sign-in; Apple will request a fresh verification code after credentials are accepted."
         case .beginNewSignIn(_) where kind == "serviceUnavailable":
@@ -12473,6 +12473,8 @@ final class V3AuthCenter {
         var reauthenticationAppleID: String?
         var reauthenticationIdentityStamp: String?
         var finishPendingCertificateActivation = false
+        // V3_REMOTE_IDENTITY_RETRY_V1: shown while working, never a result.
+        var tryingNewIdentity = false
         var diagnosticProviderResults: [[String: String]] = []
     }
 
@@ -12916,9 +12918,11 @@ final class V3AuthCenter {
             }
             return reply
         }
-        return ["session": id, "state": "working", "attempts": session.attempts,
+        var reply: [String: Any] = ["session": id, "state": "working", "attempts": session.attempts,
                 "revision": session.revision,
                 "cancellationRequested": session.cancellationRequested]
+        if session.tryingNewIdentity { reply["tryingNewIdentity"] = true }
+        return reply
     }
 
     func respond(id: String, promptID: String, answer: [String: String]) -> [String: Any]? {
@@ -13100,7 +13104,7 @@ enum V3AuthFailureDisplay {
         case "invalidCode": return "The verification code was not accepted. Enter a new code and try again."
         case "rateLimited": return "Too many authentication attempts. Apple is temporarily rate-limiting requests. Wait before trying again."
         case "signInRefusedBeforePassword": return "Apple refused this sign-in before checking your password."
-        case "anisetteIdentityRefused": return "Apple refused this Anisette identity before checking your account or password."
+        case "anisetteIdentityRefused": return "Apple turned this sign-in away before checking your account or password."
         case "serviceUnavailable": return "Apple's authentication service is temporarily unavailable. Try again later."
         case "anisetteIdentityStateInvalid": return LCAnisettePairError.safeMessage
         case "anisette": return "Authentication could not obtain valid Anisette data."
@@ -13164,6 +13168,12 @@ final class V3HeadlessAuthHandler: SignInHandler, AnisetteServerHandler {
         center.sessions[sessionID]?.revision += 1
     }
     init(sessionID: String) { self.sessionID = sessionID }
+
+    func setTryingNewIdentity(_ trying: Bool) {
+        guard let center = try? center(), center.sessions[sessionID]?.tryingNewIdentity == !trying else { return }
+        center.sessions[sessionID]?.tryingNewIdentity = trying
+        center.sessions[sessionID]?.revision += 1
+    }
 
     func remoteMacAnisetteSelected() throws -> Bool {
         _ = try center()
@@ -13248,6 +13258,7 @@ final class V3HeadlessAuthHandler: SignInHandler, AnisetteServerHandler {
     }
 
     func verificationCode(for request: TwoFactorRequest) async throws -> TwoFactorResponse {
+        setTryingNewIdentity(false)
         let clock = diagnosticAttemptClock
         await clock?.beginUserInput()
         do {
@@ -13394,6 +13405,7 @@ final class V3HeadlessAuthHandler: SignInHandler, AnisetteServerHandler {
 
     func handleSignInResult(_ result: Result<(ALTAccount, ALTAppleAPISession), Error>) async {
         guard V3HeadlessRuntime.shared.auth.sessions[sessionID]?.terminal.isEmpty == true else { return }
+        setTryingNewIdentity(false)
         switch result {
         case .success(let (account, _)):
             V3HeadlessRuntime.shared.auth.provisioningCompletion.authenticated(attemptID: sessionID,

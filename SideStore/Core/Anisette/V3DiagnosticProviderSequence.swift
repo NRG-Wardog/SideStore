@@ -182,6 +182,9 @@ actor V3DiagnosticAttemptClock {
     }
     func beginUserInput() { update(); paused = true; challengeSeen = true }
     func endUserInput() { update(); paused = false }
+    // V3_REMOTE_IDENTITY_RETRY_V1: Apple gave a definite answer before any password proof.
+    // The next identity is a new attempt with its own 60 seconds.
+    func identityRefused() { update(); elapsed = 0; appleRequestStarted = false }
     func expired() -> Bool { update(); return elapsed >= 60 }
 }
 
