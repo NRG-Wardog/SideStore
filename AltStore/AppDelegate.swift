@@ -17036,14 +17036,15 @@ public struct CombinedFailure: Error, LocalizedError {
               ["noVPN", "invalidVPN"].contains(kind) else { return nil }
         return kind
     }
-    // V3_INSTALL_VPN_READINESS_V1: the same finite observation as a refresh. The
-    // install stopped before its first step, so the missing VPN is the message.
+    // V3_INSTALL_VPN_READINESS_V1: the install stopped before its first step, so
+    // the missing VPN is the message. It needs the exact local observation; the
+    // failure kind alone does not prove that the VPN is the reason.
     private var installReadinessVPNMessage: String? {
         guard ["install", "update"].contains(operation), code == .failed, sourceStep == .refreshReadiness,
               safeCause == nil else { return nil }
-        switch signingContext["refresh_failure_kind"] {
-        case "noVPN": return "SideStore could not find a usable local VPN connection, so the installation did not start."
-        case "invalidVPN": return "SideStore could not validate the local VPN connection, so the installation did not start."
+        switch (signingContext["refresh_failure_kind"], signingContext["refresh_readiness_reason"]) {
+        case ("noVPN", "vpnUnavailable"): return "SideStore could not find a usable local VPN connection, so the installation did not start."
+        case ("invalidVPN", "peerProbeFailed"): return "SideStore could not validate the local VPN connection, so the installation did not start."
         default: return nil
         }
     }
