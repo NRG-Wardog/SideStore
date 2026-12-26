@@ -832,7 +832,8 @@ final class SignInOperation: BaseStandaloneOperation<StandaloneOperationContext,
     // V3_REMOTE_IDENTITY_RETRY_V1: see V3RemoteIdentityRetryBudget. Only a sign-in the person
     // started, only on Remote Mac, and only while no password proof has been sent: on Apple's own
     // -29004 reply to the opening request with another identity, and with the same one when no
-    // answer arrived. Every other outcome ends the attempt as before.
+    // answer arrived. A spare gives way to the saved or a new identity in the end. Every other
+    // outcome ends the attempt as before.
     private func replacingRefusedIdentities<Value>(_ attempt: () async throws -> Value) async throws -> Value {
         await v3SignInHandler?.signInStarted()
         guard v3RequireInteractiveCredentials, v3ReauthenticateAppleID == nil, !v3ForceProvisioningRetry,
@@ -859,23 +860,30 @@ final class SignInOperation: BaseStandaloneOperation<StandaloneOperationContext,
                     case .nothing: throw error
                     case .noAnswer:
                         await v3SignInHandler?.signInServerFailed()
-                        guard !isCancelled, !Task.isCancelled,
-                              budget.admitRepeat(at: ProcessInfo.processInfo.systemUptime) else { throw error }
-                        try await Task.sleep(nanoseconds: UInt64(budget.lostAnswers) * 1_000_000_000)
-                        continue
-                    case .refusedByApple: await v3SignInHandler?.signInIdentityRefused()
-                    case .unknownToServer: await v3SignInHandler?.signInServerFailed()
+                        if !isCancelled, !Task.isCancelled,
+                           budget.admitRepeat(at: ProcessInfo.processInfo.systemUptime) {
+                            try await Task.sleep(nanoseconds: UInt64(budget.lostAnswers) * 1_000_000_000)
+                            continue
+                        }
+                        // The server may never have a usable answer about a spare, and a spare goes first
+                        // in every sign-in. This one goes on without it. It stays: nobody refused it.
+                        guard current.isSpare else { throw error }
+                    case .refusedByApple:
+                        await v3SignInHandler?.signInIdentityRefused()
+                        V3RemoteIdentityContinuity.dropKept(current)
+                    case .unknownToServer:
+                        await v3SignInHandler?.signInServerFailed()
+                        V3RemoteIdentityContinuity.dropKept(current)
                     }
-                    V3RemoteIdentityContinuity.dropKept(current)
                     // A sign-in is never repeated once its password proof was sent.
                     guard !opening.proofSent, !isCancelled, !Task.isCancelled,
                           budget.admitAnother(at: ProcessInfo.processInfo.systemUptime) else { throw error }
                     refusal = error
                 }
-                debugLog("[V3_AUTH] identity_refused next=\(budget.identities)")
+                debugLog("[V3_AUTH] next_identity=\(budget.identities)")
                 await v3DiagnosticAttemptClock?.identityRefused()
                 // The spare went first. The saved identity is still there and has not been asked.
-                if current.origin != .new, current.origin != .saved, let saved = current.previous {
+                if current.isSpare, let saved = current.previous {
                     try v3InstallRemoteIdentity(.saved(V3RemoteIdentityContinuity.profile(of: saved)))
                     continue
                 }
@@ -934,7 +942,7 @@ final class SignInOperation: BaseStandaloneOperation<StandaloneOperationContext,
             return v3ClassifyAuthError(error)?.rawValue == "anisetteIdentityRefused" ? .refusedByApple : .nothing
         }
         if !opening.proofSent, Self.v3AnswerWasLost(error) { return .noAnswer }
-        guard attempt.origin == .kept || attempt.origin == .computer else { return .nothing }
+        guard attempt.isSpare else { return .nothing }
         switch v3AccountUnderlyingError(error) {
         case ILoaderRemoteError.reprovisionRequired: return .unknownToServer
         case ServerError.underlyingError(let code, _) where code == -22410 || code == -80045: return .refusedByApple

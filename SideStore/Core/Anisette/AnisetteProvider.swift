@@ -223,6 +223,7 @@ final class V3RemoteAnisetteAttempt: @unchecked Sendable {
         case prepared(V3PreparedRemoteIdentity)
     }
     enum Origin: String, Sendable { case saved, kept, computer, new }
+    var isSpare: Bool { origin == .kept || origin == .computer }
     let previous: V3RemoteIdentityRecord?
     let identityID: String
     let origin: Origin
@@ -310,8 +311,11 @@ enum V3RemoteIdentityContinuity {
         return try V3RemoteAnisetteAttempt(record: previous, using: .saved(profile(of: previous)),
             authorization: authorization)
     }
-    // A spare that cannot be read never stands in the way of the saved identity.
-    static func keptIdentity() -> V3KeptRemoteIdentity? { (try? Keychain.shared.keptRemoteIdentity()) ?? nil }
+    // A spare that cannot be read or described never stands in the way of the saved identity.
+    static func keptIdentity() -> V3KeptRemoteIdentity? {
+        guard let kept = (try? Keychain.shared.keptRemoteIdentity()) ?? nil, (try? kept.madeAs()) != nil else { return nil }
+        return kept
+    }
     // The Mac a saved identity was made as. Nil when an older build saved it: the server's own
     // current answer is used then, as before.
     static func profile(of record: V3RemoteIdentityRecord?) throws -> ILoaderRemoteProfile? {
@@ -331,7 +335,7 @@ enum V3RemoteIdentityContinuity {
     }
     // Apple or the server turned the spare away for good. The saved identity is not touched.
     static func dropKept(_ attempt: V3RemoteAnisetteAttempt) {
-        guard attempt.origin == .kept || attempt.origin == .computer else { return }
+        guard attempt.isSpare else { return }
         try? Keychain.shared.forgetKeptRemoteIdentity(attempt.identityID)
     }
     static func admittedRecord() throws -> V3RemoteIdentityRecord? {
