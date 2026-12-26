@@ -830,8 +830,9 @@ final class SignInOperation: BaseStandaloneOperation<StandaloneOperationContext,
     }
 
     // V3_REMOTE_IDENTITY_RETRY_V1: see V3RemoteIdentityRetryBudget. Only a sign-in the person
-    // started, only on Remote Mac, and only on Apple's own -29004 reply to the opening request,
-    // while no password proof has been sent. Every other outcome ends the attempt as before.
+    // started, only on Remote Mac, and only while no password proof has been sent: on Apple's own
+    // -29004 reply to the opening request with another identity, and with the same one when no
+    // answer arrived. Every other outcome ends the attempt as before.
     private func replacingRefusedIdentities<Value>(_ attempt: () async throws -> Value) async throws -> Value {
         await v3SignInHandler?.signInStarted()
         guard v3RequireInteractiveCredentials, v3ReauthenticateAppleID == nil, !v3ForceProvisioningRetry,
@@ -856,6 +857,12 @@ final class SignInOperation: BaseStandaloneOperation<StandaloneOperationContext,
                 } catch {
                     switch v3IdentityVerdict(error, opening: opening, attempt: current) {
                     case .nothing: throw error
+                    case .noAnswer:
+                        await v3SignInHandler?.signInServerFailed()
+                        guard !isCancelled, !Task.isCancelled,
+                              budget.admitRepeat(at: ProcessInfo.processInfo.systemUptime) else { throw error }
+                        try await Task.sleep(nanoseconds: UInt64(budget.lostAnswers) * 1_000_000_000)
+                        continue
                     case .refusedByApple: await v3SignInHandler?.signInIdentityRefused()
                     case .unknownToServer: await v3SignInHandler?.signInServerFailed()
                     }
@@ -921,16 +928,27 @@ final class SignInOperation: BaseStandaloneOperation<StandaloneOperationContext,
     // decision, as before. A spare goes first in every sign-in, so it is also given up when Apple
     // says it was made as another Mac (-22410) or is of a kind it refuses (-80045), or when the
     // server no longer takes it. Otherwise it would stand in the way of all later sign-ins.
-    private enum V3IdentityVerdict { case nothing, refusedByApple, unknownToServer }
+    private enum V3IdentityVerdict { case nothing, noAnswer, refusedByApple, unknownToServer }
     private func v3IdentityVerdict(_ error: Error, opening: GrandSlamOpeningRecord, attempt: V3RemoteAnisetteAttempt) -> V3IdentityVerdict {
         if opening.identityRefusedBeforeProof {
             return v3ClassifyAuthError(error)?.rawValue == "anisetteIdentityRefused" ? .refusedByApple : .nothing
         }
+        if !opening.proofSent, Self.v3AnswerWasLost(error) { return .noAnswer }
         guard attempt.origin == .kept || attempt.origin == .computer else { return .nothing }
         switch v3AccountUnderlyingError(error) {
         case ILoaderRemoteError.reprovisionRequired: return .unknownToServer
         case ServerError.underlyingError(let code, _) where code == -22410 || code == -80045: return .refusedByApple
         default: return .nothing
+        }
+    }
+
+    // The connection broke, or the server that prepares the sign-in failed. A timeout has already
+    // waited long enough.
+    private static func v3AnswerWasLost(_ error: Error) -> Bool {
+        switch v3AccountUnderlyingError(error) {
+        case let lost as URLError: return lost.code != .timedOut && lost.code != .cancelled
+        case is POSIXError, ILoaderRemoteError.invalidResponse, ILoaderRemoteError.httpStatus: return true
+        default: return false
         }
     }
 

@@ -166,20 +166,30 @@ final class V3RemoteAttemptAuthorization: @unchecked Sendable {
 // Apple accepted about one in twelve: twenty tries then fail one time in six, sixty one
 // time in two hundred. New identities are made a few at a time, because making one takes
 // seconds; Apple's sign-in is still asked about one after the other. The server failing
-// twice for everything underway ends the search.
+// twice for everything underway ends the search. An answer that never arrives says nothing
+// about the identity, so the same one is asked about again: three times in all.
 struct V3RemoteIdentityRetryBudget {
     static let maximumIdentities = 60
     static let maximumDuration: TimeInterval = 180
     static let preparedAhead = 3
     static let maximumServerFailures = 2 * preparedAhead
+    static let maximumLostAnswers = 3
     private(set) var identities = 1
+    private(set) var lostAnswers = 0
     private let startedAt: TimeInterval
     init(startedAt: TimeInterval) { self.startedAt = startedAt }
+    private func hasTime(at now: TimeInterval) -> Bool {
+        now.isFinite && now >= startedAt && now - startedAt < Self.maximumDuration
+    }
     mutating func admitAnother(at now: TimeInterval) -> Bool {
-        guard identities < Self.maximumIdentities, now.isFinite, now >= startedAt,
-              now - startedAt < Self.maximumDuration else { return false }
+        guard identities < Self.maximumIdentities, hasTime(at: now) else { return false }
         identities += 1
+        lostAnswers = 0
         return true
+    }
+    mutating func admitRepeat(at now: TimeInterval) -> Bool {
+        lostAnswers += 1
+        return lostAnswers < Self.maximumLostAnswers && hasTime(at: now)
     }
     // Never more at once than there are tries left.
     var wantedAhead: Int { min(Self.preparedAhead, Self.maximumIdentities - identities + 1) }
