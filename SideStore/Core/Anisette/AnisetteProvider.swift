@@ -162,11 +162,16 @@ final class V3RemoteAttemptAuthorization: @unchecked Sendable {
 // Owner decision, 2026-12-25. Apple refuses most new Remote Mac identities at the
 // opening sign-in request (-29004), before it looks at the account, and never changes
 // its answer for one identity. A sign-in the person started therefore tries the next
-// new identity by itself. The bounds are fixed: about 3 to 4 seconds each, one after
-// the other, on the same server.
+// new identity by itself, on the same server, within these fixed bounds. On 2026-12-26
+// Apple accepted about one in twelve: twenty tries then fail one time in six, sixty one
+// time in two hundred. New identities are made a few at a time, because making one takes
+// seconds; Apple's sign-in is still asked about one after the other. The server failing
+// twice for everything underway ends the search.
 struct V3RemoteIdentityRetryBudget {
-    static let maximumIdentities = 20
+    static let maximumIdentities = 60
     static let maximumDuration: TimeInterval = 180
+    static let preparedAhead = 3
+    static let maximumServerFailures = 2 * preparedAhead
     private(set) var identities = 1
     private let startedAt: TimeInterval
     init(startedAt: TimeInterval) { self.startedAt = startedAt }
@@ -176,25 +181,69 @@ struct V3RemoteIdentityRetryBudget {
         identities += 1
         return true
     }
+    // Never more at once than there are tries left.
+    var wantedAhead: Int { min(Self.preparedAhead, Self.maximumIdentities - identities + 1) }
+}
+
+// One new identity, made while Apple still answers about another one. It has not been used
+// for a sign-in and holds no account data. Unless an attempt takes it, it is simply dropped.
+struct V3PreparedRemoteIdentity: Sendable, CustomStringConvertible, CustomDebugStringConvertible {
+    // Its sign-in headers carry a one-time password. Later than this they are asked for again.
+    static let headersLifetime: TimeInterval = 10
+    var description: String { "Prepared remote identity (redacted)" }
+    var debugDescription: String { description }
+    let state: ILoaderRemoteState
+    let headers: ALTAnisetteData
+    let madeAt: TimeInterval
+    static func make(profile: ILoaderRemoteProfile?) async throws -> V3PreparedRemoteIdentity {
+        let client = ILoaderRemoteAnisetteClient(endpoint: .macJkcoxson,
+            acquisitionTimeoutNanoseconds: 30_000_000_000, profile: profile)
+        defer { client.invalidate() }
+        let made = try await client.fetch(state: ILoaderRemoteState(profile: try await client.fetchProfile()), sim: nil)
+        return V3PreparedRemoteIdentity(state: made.1, headers: made.0, madeAt: ProcessInfo.processInfo.systemUptime)
+    }
 }
 
 final class V3RemoteAnisetteAttempt: @unchecked Sendable {
+    // Which identity this attempt signs in with. Any other than the saved one replaces the
+    // saved one, but only after it has completed the sign-in.
+    enum Identity: Sendable {
+        case saved(ILoaderRemoteProfile?) // Or a new one, made on first use, when none is saved.
+        case kept(V3KeptRemoteIdentity)
+        case prepared(V3PreparedRemoteIdentity)
+    }
+    enum Origin: String, Sendable { case saved, kept, computer, new }
     let previous: V3RemoteIdentityRecord?
     let identityID: String
+    let origin: Origin
     let context: ILoaderRemoteAuthenticationContext
     let authorization: V3RemoteAttemptAuthorization?
     private let registrationID: String?
     private let mayProvision: Bool
-    private let rotatesRefused: Bool
-    init(record: V3RemoteIdentityRecord?, mayProvision: Bool = true, rotatingRefused: Bool = false,
+    private var rotatesRefused: Bool { previous != nil && previous?.identityID != identityID }
+    init(record: V3RemoteIdentityRecord?, using identity: Identity = .saved(nil), mayProvision: Bool = true,
          authorization: V3RemoteAttemptAuthorization? = nil,
          isAuthorized: @escaping @Sendable () -> Bool = { true }) throws {
         try record?.validated()
-        let reused = rotatingRefused ? nil : record
-        previous = record; identityID = reused?.identityID ?? UUID().uuidString
+        previous = record
         self.authorization = authorization
-        self.mayProvision = mayProvision; rotatesRefused = rotatingRefused && record != nil
-        let source = ILoaderAttemptAnisetteSource(record: reused, mayProvision: mayProvision)
+        self.mayProvision = mayProvision
+        let source: ILoaderAttemptAnisetteSource
+        switch identity {
+        case .saved(let profile):
+            identityID = record?.identityID ?? UUID().uuidString
+            origin = record == nil ? .new : .saved
+            source = ILoaderAttemptAnisetteSource(record: record, profile: profile, mayProvision: mayProvision)
+        case .kept(let kept):
+            try kept.validated()
+            identityID = kept.record.identityID
+            origin = kept.source == .computer ? .computer : .kept
+            source = ILoaderAttemptAnisetteSource(record: kept.record, profile: try kept.madeAs(), mayProvision: false)
+        case .prepared(let prepared):
+            identityID = UUID().uuidString
+            origin = .new
+            source = ILoaderAttemptAnisetteSource(prepared: prepared)
+        }
         context = ILoaderRemoteAuthenticationContext(endpoint: .macJkcoxson,
             canceller: { source.invalidate() },
             isAuthorized: { (authorization?.isAuthorized() ?? true) && isAuthorized() },
@@ -213,13 +262,13 @@ final class V3RemoteAnisetteAttempt: @unchecked Sendable {
                                        rotatesRefused: rotatesRefused)
     }
     // The refused identity ends here. Nothing saved changes: a saved identity is replaced
-    // only when the new one has completed this sign-in. The account authorization captured
+    // only when the other one has completed this sign-in. The account authorization captured
     // at the start stays in force, so any other account change still revokes the attempt.
     // Refresh and continuation attempts may not provision and cannot come this way.
-    func withNewIdentity() throws -> V3RemoteAnisetteAttempt {
+    func replaced(by identity: Identity) throws -> V3RemoteAnisetteAttempt {
         guard mayProvision, let authorization else { throw V3RemoteIdentityError.manualSignInRequired }
         try context.checkActive()
-        let next = try V3RemoteAnisetteAttempt(record: previous, rotatingRefused: true, authorization: authorization)
+        let next = try V3RemoteAnisetteAttempt(record: previous, using: identity, authorization: authorization)
         context.invalidate()
         return next
     }
@@ -229,6 +278,12 @@ func makeILoaderRemoteAuthenticationContext() throws -> ILoaderRemoteAuthenticat
     try V3RemoteIdentityContinuity.manualAttempt().context
 }
 
+extension V3KeptRemoteIdentity {
+    func madeAs() throws -> ILoaderRemoteProfile {
+        try ILoaderRemoteProfile.describing(clientInfo: clientInfo, userAgent: userAgent, endpoint: .macJkcoxson)
+    }
+}
+
 enum V3RemoteIdentityContinuity {
     static func binding(_ credentials: LCEmbeddedAuthenticationSnapshot) throws -> Data {
         try V3RemoteIdentityRecord.credentialBinding(appleID: credentials.appleIDEmailAddress,
@@ -236,8 +291,38 @@ enum V3RemoteIdentityContinuity {
     }
     static func manualAttempt() throws -> V3RemoteAnisetteAttempt {
         let previous = try Keychain.shared.remoteIdentityRecord()
-        return try V3RemoteAnisetteAttempt(record: previous,
-            authorization: V3RemoteAttemptAuthorization(previous: previous))
+        let authorization = try V3RemoteAttemptAuthorization(previous: previous)
+        // The spare goes first: Apple let it past the opening request after it refused the saved
+        // one, or the person has just brought it here.
+        if let kept = keptIdentity(), kept.record.identityID != previous?.identityID {
+            return try V3RemoteAnisetteAttempt(record: previous, using: .kept(kept), authorization: authorization)
+        }
+        return try V3RemoteAnisetteAttempt(record: previous, using: .saved(profile(of: previous)),
+            authorization: authorization)
+    }
+    // A spare that cannot be read never stands in the way of the saved identity.
+    static func keptIdentity() -> V3KeptRemoteIdentity? { (try? Keychain.shared.keptRemoteIdentity()) ?? nil }
+    // The Mac a saved identity was made as. Nil when an older build saved it: the server's own
+    // current answer is used then, as before.
+    static func profile(of record: V3RemoteIdentityRecord?) throws -> ILoaderRemoteProfile? {
+        guard let record, let kept = keptIdentity(), kept.record.identityID == record.identityID else { return nil }
+        return try kept.madeAs()
+    }
+    // V3_KEPT_REMOTE_IDENTITY_V1: Apple has just let a new identity past the opening request.
+    // The person may still mistype the password or give up on the code; the next sign-in then
+    // starts from this one. Failing to keep it does not fail the sign-in.
+    static func keepAccepted(_ attempt: V3RemoteAnisetteAttempt) async {
+        guard attempt.origin == .new, let state = try? await attempt.context.identityState(),
+              let blob = state.adiPB else { return }
+        let record = V3RemoteIdentityRecord(schemaVersion: 1, identityID: attempt.identityID,
+            endpoint: state.profile.endpoint.rawValue, identity: state.identity, adiPB: blob, routeBinding: nil)
+        try? Keychain.shared.keepRemoteIdentity(V3KeptRemoteIdentity(source: .accepted, record: record,
+            clientInfo: state.profile.clientInfo, userAgent: state.profile.userAgent))
+    }
+    // Apple or the server turned the spare away for good. The saved identity is not touched.
+    static func dropKept(_ attempt: V3RemoteAnisetteAttempt) {
+        guard attempt.origin == .kept || attempt.origin == .computer else { return }
+        try? Keychain.shared.forgetKeptRemoteIdentity(attempt.identityID)
     }
     static func admittedRecord() throws -> V3RemoteIdentityRecord? {
         guard let marker = try Keychain.shared.remoteIdentityRouteMarker() else {
@@ -260,7 +345,7 @@ enum V3RemoteIdentityContinuity {
     }
     static func continuationAttempt() throws -> V3RemoteAnisetteAttempt? {
         guard let record = try admittedRecord() else { return nil }
-        return try V3RemoteAnisetteAttempt(record: record, mayProvision: false,
+        return try V3RemoteAnisetteAttempt(record: record, using: .saved(profile(of: record)), mayProvision: false,
             authorization: V3RemoteAttemptAuthorization(previous: record))
     }
     static func commit(_ handoff: V3RemoteIdentityHandoff?, credentials: LCEmbeddedAuthenticationSnapshot) throws {
@@ -405,7 +490,8 @@ enum V3RemoteRequestLeases {
             throw V3RemoteIdentityError.manualSignInRequired
         }
         let marker = try Keychain.shared.remoteIdentityRouteMarker()
-        let attempt = try V3RemoteAnisetteAttempt(record: record, mayProvision: false, isAuthorized: {
+        let profile = try V3RemoteIdentityContinuity.profile(of: record)
+        let attempt = try V3RemoteAnisetteAttempt(record: record, using: .saved(profile), mayProvision: false, isAuthorized: {
             guard auth.v3IdentityIsStable, auth.v3IdentityStamp == stamp else { return false }
             do {
                 return try Keychain.shared.authenticationSnapshot() == credentials &&
@@ -431,14 +517,21 @@ enum V3RemoteRequestLeases {
 // V3_REMOTE_IDENTITY_RUNTIME_END
 
 private actor ILoaderAttemptAnisetteSource {
-    private nonisolated let client = ILoaderRemoteAnisetteClient(endpoint: .macJkcoxson)
+    private nonisolated let client: ILoaderRemoteAnisetteClient
     private let record: V3RemoteIdentityRecord?
     private let mayProvision: Bool
+    private var prepared: V3PreparedRemoteIdentity?
     private var state: ILoaderRemoteState?
     private var fetching = false
 
-    init(record: V3RemoteIdentityRecord?, mayProvision: Bool) {
+    init(record: V3RemoteIdentityRecord?, profile: ILoaderRemoteProfile?, mayProvision: Bool) {
         self.record = record; self.mayProvision = mayProvision
+        client = ILoaderRemoteAnisetteClient(endpoint: .macJkcoxson, profile: profile)
+    }
+    init(prepared: V3PreparedRemoteIdentity) {
+        record = nil; mayProvision = false
+        self.prepared = prepared; state = prepared.state
+        client = ILoaderRemoteAnisetteClient(endpoint: .macJkcoxson, profile: prepared.state.profile)
     }
     nonisolated func invalidate() { client.invalidate() }
     func snapshot() throws -> ILoaderRemoteState {
@@ -453,6 +546,11 @@ private actor ILoaderAttemptAnisetteSource {
         fetching = true
         defer { fetching = false }
         try Task.checkCancellation()
+        if let ready = prepared {
+            prepared = nil
+            let age = ProcessInfo.processInfo.systemUptime - ready.madeAt
+            if sim == nil, age >= 0, age < V3PreparedRemoteIdentity.headersLifetime { return ready.headers }
+        }
         if state == nil {
             let profile = try await client.fetchProfile()
             try Task.checkCancellation()

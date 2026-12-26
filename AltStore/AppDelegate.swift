@@ -6742,7 +6742,7 @@ enum V3AuthTerminalFailureActionPolicy {
         case .beginNewSignIn(_) where kind == "signInRefusedBeforePassword":
             return "Check the Apple ID address for a typo, then start one new sign-in. If the address is right, do not keep trying: a new password or more attempts will not help and can lock the account."
         case .beginNewSignIn(_) where kind == "anisetteIdentityRefused":
-            return "Your password is not the problem and nothing needs to be reset. Wait a few minutes, then start a new sign-in with Remote Mac. The app then tries several times by itself."
+            return "Your password is not the problem and nothing needs to be reset. Start a new sign-in later. If iLoader still signs in on your computer, this app can use its sign-in data: see Troubleshooting on the project page."
         case .beginNewSignIn(_) where kind == "invalidCode":
             return "This sign-in attempt ended. Start a new sign-in; Apple will request a fresh verification code after credentials are accepted."
         case .beginNewSignIn(_) where kind == "serviceUnavailable":
@@ -12473,9 +12473,41 @@ final class V3AuthCenter {
         var reauthenticationAppleID: String?
         var reauthenticationIdentityStamp: String?
         var finishPendingCertificateActivation = false
-        // V3_REMOTE_IDENTITY_RETRY_V1: shown while working, never a result.
-        var tryingNewIdentity = false
+        var signInReport = SignInReport()
         var diagnosticProviderResults: [[String: String]] = []
+    }
+
+    // V3_SIGN_IN_REPORT_V1: where a sign-in stands, in steps a person can follow. The host shows
+    // it and puts it on top of the copied diagnostics. It only observes: it holds no account
+    // data, identity or server answer, and nothing is decided from it.
+    struct SignInReport {
+        enum Step: Int { case prepare = 1, opening, password, code, finishing }
+        private var step: Step?
+        private var startedAt: TimeInterval?, endedAt: TimeInterval?
+        private var tries = 0, limit = 0, first = "", current = ""
+        var refused = 0, serverFailures = 0
+
+        mutating func reached(_ next: Step, at now: TimeInterval) {
+            startedAt = startedAt ?? now
+            // Preparing another try is still part of Apple letting the app in.
+            if next == .prepare { step = tries > 1 ? .opening : .prepare }
+            else if next.rawValue > (step?.rawValue ?? 0) { step = next }
+        }
+        mutating func trying(_ number: Int, of limit: Int, origin: String) {
+            if tries == 0 { first = origin }
+            tries = number; self.limit = limit; current = origin
+        }
+        mutating func ended(at now: TimeInterval) { endedAt = endedAt ?? now }
+        func wire(at now: TimeInterval) -> [String: Any]? {
+            guard let step, let startedAt else { return nil }
+            var wire: [String: Any] = ["version": 1, "step": step.rawValue,
+                                       "seconds": max(0, Int((endedAt ?? now) - startedAt))]
+            if tries > 0 {
+                wire.merge(["tries": tries, "limit": limit, "first": first, "current": current,
+                            "refused": refused, "serverFailures": serverFailures]) { $1 }
+            }
+            return wire
+        }
     }
 
     // Privacy-safe record of a finished-but-incomplete provisioning attempt, so
@@ -12894,6 +12926,9 @@ final class V3AuthCenter {
         if let rows = sessions[id]?.diagnosticProviderResults, !rows.isEmpty {
             response["diagnosticProviderResults"] = rows
         }
+        if let report = sessions[id]?.signInReport.wire(at: ProcessInfo.processInfo.systemUptime) {
+            response["signInReport"] = report
+        }
         return response
     }
 
@@ -12918,11 +12953,9 @@ final class V3AuthCenter {
             }
             return reply
         }
-        var reply: [String: Any] = ["session": id, "state": "working", "attempts": session.attempts,
+        return ["session": id, "state": "working", "attempts": session.attempts,
                 "revision": session.revision,
                 "cancellationRequested": session.cancellationRequested]
-        if session.tryingNewIdentity { reply["tryingNewIdentity"] = true }
-        return reply
     }
 
     func respond(id: String, promptID: String, answer: [String: String]) -> [String: Any]? {
@@ -13072,6 +13105,7 @@ final class V3AuthCenter {
             requestTrace: observation.requestTrace, headerProvenance: observation.headerProvenance,
             providerObservation: observation.providerObservation, loginTrace: session.loginDiagnosticTrace.snapshot())
         guard session.terminal.setIfEmpty(response) else { return false }
+        session.signInReport.ended(at: ProcessInfo.processInfo.systemUptime)
         session.revision += 1
         session.terminalAt = Date()
         sessions[id] = session
@@ -13169,11 +13203,19 @@ final class V3HeadlessAuthHandler: SignInHandler, AnisetteServerHandler {
     }
     init(sessionID: String) { self.sessionID = sessionID }
 
-    func setTryingNewIdentity(_ trying: Bool) {
-        guard let center = try? center(), center.sessions[sessionID]?.tryingNewIdentity == !trying else { return }
-        center.sessions[sessionID]?.tryingNewIdentity = trying
-        center.sessions[sessionID]?.revision += 1
+    // V3_SIGN_IN_REPORT_V1: progress only. It is no new state, so the revision stays.
+    private func report(_ change: (inout V3AuthCenter.SignInReport, TimeInterval) -> Void) {
+        guard let center = try? center(), var report = center.sessions[sessionID]?.signInReport else { return }
+        change(&report, ProcessInfo.processInfo.systemUptime)
+        center.sessions[sessionID]?.signInReport = report
     }
+    func signInStarted() { report { report, _ in report = V3AuthCenter.SignInReport() } }
+    func signInReached(_ step: V3AuthCenter.SignInReport.Step) { report { $0.reached(step, at: $1) } }
+    func signInTries(identity: Int, limit: Int, origin: String) {
+        report { report, _ in report.trying(identity, of: limit, origin: origin) }
+    }
+    func signInIdentityRefused() { report { report, _ in report.refused += 1 } }
+    func signInServerFailed() { report { report, _ in report.serverFailures += 1 } }
 
     func remoteMacAnisetteSelected() throws -> Bool {
         _ = try center()
@@ -13207,6 +13249,7 @@ final class V3HeadlessAuthHandler: SignInHandler, AnisetteServerHandler {
             if !UserDefaults.standard.useOnDeviceAnisette { providers.append("remoteServer") }
             promptValue["diagnosticProviders"] = providers
             promptValue["diagnosticOnDeviceSource"] = ownedEligibility.rawValue
+            if let state = V3ComputerIdentityFile.state() { promptValue["computerSignInData"] = state.rawValue }
         }
         let prompt = promptValue
         guard let promptID = prompt["id"] as? String else { throw CancellationError() }
@@ -13253,12 +13296,15 @@ final class V3HeadlessAuthHandler: SignInHandler, AnisetteServerHandler {
         if remoteMacAnisetteSelection == nil {
             remoteMacAnisetteSelection = answer["anisetteProvider"] == "remoteMac"
         }
+        if offersRemote, remoteMacAnisetteSelection == true || diagnosticProviderPlan?.providers.contains(.remoteMac) == true {
+            V3ComputerIdentityFile.take()
+        }
         V3HeadlessRuntime.shared.auth.sessions[sessionID]?.submittedAppleID = appleID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return (appleID, password)
     }
 
     func verificationCode(for request: TwoFactorRequest) async throws -> TwoFactorResponse {
-        setTryingNewIdentity(false)
+        signInReached(.code)
         let clock = diagnosticAttemptClock
         await clock?.beginUserInput()
         do {
@@ -13405,19 +13451,22 @@ final class V3HeadlessAuthHandler: SignInHandler, AnisetteServerHandler {
 
     func handleSignInResult(_ result: Result<(ALTAccount, ALTAppleAPISession), Error>) async {
         guard V3HeadlessRuntime.shared.auth.sessions[sessionID]?.terminal.isEmpty == true else { return }
-        setTryingNewIdentity(false)
         switch result {
         case .success(let (account, _)):
+            signInReached(.finishing)
             V3HeadlessRuntime.shared.auth.provisioningCompletion.authenticated(attemptID: sessionID,
                 owner: account.appleID, identityStamp: AuthManager.shared.v3IdentityStamp)
             V3HeadlessRuntime.shared.auth.sessions[sessionID]?.previousFailure = nil
             V3HeadlessRuntime.shared.auth.sessions[sessionID]?.authenticatedAppleID =
                 account.appleID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         case .failure(let error):
+            report { $0.ended(at: $1) }
             guard let kind = v3ClassifyAuthError(error) else {
                 V3HeadlessRuntime.shared.auth.sessions[sessionID]?.previousFailure = nil
                 return
             }
+            // These answers are about the account, so Apple did let the app in.
+            if [.invalidCredentials, .appSpecificPasswordRequired, .accountRepairRequired].contains(kind) { signInReached(.password) }
             let diagnosed = v3AccountOperationFailure(error, step: .authenticate)
             let failure = CombinedFailure.capture(diagnosed, operation: "signIn", stage: .authentication, id: sessionID)
             let observation = V3HeadlessRuntime.shared.auth.sessions[sessionID]?.authenticationDiagnosticTrace.snapshot()

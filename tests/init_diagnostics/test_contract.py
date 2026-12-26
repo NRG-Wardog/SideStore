@@ -146,7 +146,11 @@ class InitializerDiagnosticContract(unittest.TestCase):
         host = (lc / 'LiveContainerSwiftUI/Views/V3UnifiedShell.swift').read_text()
         terminal_copy = declaration(host, '    static func failureDetails(from failure:')
         self.assertIn('V3AuthFailureDiagnosticsPolicy.render(failure,', terminal_copy)
-        self.assertIn('UIPasteboard.general.string = V3AuthStore.failureDetails(from: failure)', host)
+        self.assertIn('UIPasteboard.general.string = auth.diagnostics(for: failure)', host)
+        # A plain-words report may go on top; the complete technical text always follows it.
+        copied = declaration(host, '    func diagnostics(for failure:')
+        self.assertIn('let details = Self.failureDetails(from: failure)\n        guard let signInReport else { return details }', copied)
+        self.assertIn('"\\n\\nTECHNICAL DETAILS\\n" + details', copied)
         self.assertIn('UIPasteboard.general.string = V3DiagnosticCopy.details(visibleMessage: auth.currentAttemptFailure.message, technical: auth.currentAttemptFailure.technicalDetails)', host)
         self.assertIn('V3DiagnosticCopy.details(visibleMessage:', (HERE / 'host_harness.swift').read_text())
         for source in [self.source, host]:

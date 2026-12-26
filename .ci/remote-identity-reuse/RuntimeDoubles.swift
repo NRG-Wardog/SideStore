@@ -119,12 +119,22 @@ final class FixtureProviderBackend: @unchecked Sendable {
 
 public actor ILoaderRemoteAnisetteClient {
     public let endpoint: ILoaderRemoteEndpoint
-    public init(endpoint: ILoaderRemoteEndpoint) { self.endpoint = endpoint }
+    private let known: ILoaderRemoteProfile?
+    public init(endpoint: ILoaderRemoteEndpoint, acquisitionTimeoutNanoseconds: UInt64 = 0, profile: ILoaderRemoteProfile? = nil) {
+        self.endpoint = endpoint; known = profile
+    }
     public nonisolated func invalidate() {}
-    public func fetchProfile() async throws -> ILoaderRemoteProfile { FixtureProviderBackend.shared.profile() }
+    public func fetchProfile() async throws -> ILoaderRemoteProfile { known ?? FixtureProviderBackend.shared.profile() }
     public func fetch(state: ILoaderRemoteState, sim: String?) async throws -> (AnisetteData, ILoaderRemoteState) {
         try state.validated(for: state.profile)
         return try await FixtureProviderBackend.shared.fetch(state)
+    }
+}
+
+// The production rules for this description run in SideSign's iloader-auth-parity suite.
+extension ILoaderRemoteProfile {
+    static func describing(clientInfo: String, userAgent: String, endpoint: ILoaderRemoteEndpoint) throws -> ILoaderRemoteProfile {
+        ILoaderRemoteProfile(endpoint: endpoint, clientInfo: clientInfo, userAgent: userAgent)
     }
 }
 

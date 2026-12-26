@@ -833,34 +833,122 @@ final class SignInOperation: BaseStandaloneOperation<StandaloneOperationContext,
     // started, only on Remote Mac, and only on Apple's own -29004 reply to the opening request,
     // while no password proof has been sent. Every other outcome ends the attempt as before.
     private func replacingRefusedIdentities<Value>(_ attempt: () async throws -> Value) async throws -> Value {
+        await v3SignInHandler?.signInStarted()
         guard v3RequireInteractiveCredentials, v3ReauthenticateAppleID == nil, !v3ForceProvisioningRetry,
               v3RemoteContextSnapshot() != nil else {
-            return try await attempt()
+            return try await GrandSlamOpeningRecord.$current.withValue(v3OpeningRecord()) { try await attempt() }
         }
         var budget = V3RemoteIdentityRetryBudget(startedAt: ProcessInfo.processInfo.systemUptime)
-        while true {
-            let opening = GrandSlamOpeningRecord()
-            do {
-                return try await GrandSlamOpeningRecord.$current.withValue(opening) {
-                    try await attempt()
+        return try await withThrowingTaskGroup(of: Result<V3PreparedRemoteIdentity, Error>.self) { ahead in
+            defer { ahead.cancelAll() }
+            var underway = 0, serverFailures = 0, profile: ILoaderRemoteProfile?
+            while true {
+                guard let current = v3RemoteAnisetteLock.withLock({ v3RemoteAnisetteAttempt }) else {
+                    throw ILoaderRemoteError.consentRequired
                 }
-            } catch {
-                guard opening.identityRefusedBeforeProof, v3ClassifyAuthError(error)?.rawValue == "anisetteIdentityRefused",
-                      !isCancelled, !Task.isCancelled,
-                      budget.admitAnother(at: ProcessInfo.processInfo.systemUptime) else { throw error }
+                await v3SignInHandler?.signInTries(identity: budget.identities,
+                    limit: V3RemoteIdentityRetryBudget.maximumIdentities, origin: current.origin.rawValue)
+                let opening = v3OpeningRecord(), refusal: Error
+                do {
+                    return try await GrandSlamOpeningRecord.$current.withValue(opening) {
+                        try await attempt()
+                    }
+                } catch {
+                    switch v3IdentityVerdict(error, opening: opening, attempt: current) {
+                    case .nothing: throw error
+                    case .refusedByApple: await v3SignInHandler?.signInIdentityRefused()
+                    case .unknownToServer: await v3SignInHandler?.signInServerFailed()
+                    }
+                    V3RemoteIdentityContinuity.dropKept(current)
+                    // A sign-in is never repeated once its password proof was sent.
+                    guard !opening.proofSent, !isCancelled, !Task.isCancelled,
+                          budget.admitAnother(at: ProcessInfo.processInfo.systemUptime) else { throw error }
+                    refusal = error
+                }
                 debugLog("[V3_AUTH] identity_refused next=\(budget.identities)")
-                try v3InstallNewRemoteIdentity()
                 await v3DiagnosticAttemptClock?.identityRefused()
-                await (signInHandler as? V3HeadlessAuthHandler)?.setTryingNewIdentity(true)
+                // The spare went first. The saved identity is still there and has not been asked.
+                if current.origin != .new, current.origin != .saved, let saved = current.previous {
+                    try v3InstallRemoteIdentity(.saved(V3RemoteIdentityContinuity.profile(of: saved)))
+                    continue
+                }
+                // One answer from the server about its Mac is enough for the whole sign-in.
+                if profile == nil, current.origin == .new {
+                    profile = (try? await current.context.identityState())?.profile
+                }
+                var next: V3PreparedRemoteIdentity?
+                while next == nil {
+                    while underway < budget.wantedAhead {
+                        let known = profile, pause = UInt64(serverFailures) * 1_000_000_000
+                        ahead.addTask { await Self.v3PrepareIdentity(profile: known, after: pause) }
+                        underway += 1
+                    }
+                    guard let made = try await ahead.next() else { throw refusal }
+                    underway -= 1
+                    guard !isCancelled, !Task.isCancelled else { throw CancellationError() }
+                    switch made {
+                    case .success(let identity): next = identity; serverFailures = 0
+                    case .failure:
+                        // The server skipping one is no reason to stop. Several in a row are: the
+                        // error is still Apple's refusal, and the report names the server too.
+                        serverFailures += 1
+                        await v3SignInHandler?.signInServerFailed()
+                        guard serverFailures < V3RemoteIdentityRetryBudget.maximumServerFailures else { throw refusal }
+                    }
+                }
+                guard let next else { throw refusal }
+                try v3InstallRemoteIdentity(.prepared(next))
             }
         }
     }
 
-    private func v3InstallNewRemoteIdentity() throws {
+    private var v3SignInHandler: V3HeadlessAuthHandler? { signInHandler as? V3HeadlessAuthHandler }
+
+    // Made next to a sign-in that is still running, so it stays out of that sign-in's own trace.
+    private static func v3PrepareIdentity(profile: ILoaderRemoteProfile?, after pause: UInt64) async -> Result<V3PreparedRemoteIdentity, Error> {
+        do {
+            if pause > 0 { try await Task.sleep(nanoseconds: pause) }
+            return .success(try await LoginDiagnosticTrace.$current.withValue(nil) {
+                try await AuthenticationDiagnosticTrace.$current.withValue(nil) {
+                    try await V3PreparedRemoteIdentity.make(profile: profile)
+                }
+            })
+        } catch { return .failure(error) }
+    }
+
+    // What a failed try says about the identity itself. A new or saved one is refused only by
+    // -29004 to the opening request; a saved one the server no longer takes stays the person's own
+    // decision, as before. A spare goes first in every sign-in, so it is also given up when Apple
+    // says it was made as another Mac (-22410) or is of a kind it refuses (-80045), or when the
+    // server no longer takes it. Otherwise it would stand in the way of all later sign-ins.
+    private enum V3IdentityVerdict { case nothing, refusedByApple, unknownToServer }
+    private func v3IdentityVerdict(_ error: Error, opening: GrandSlamOpeningRecord, attempt: V3RemoteAnisetteAttempt) -> V3IdentityVerdict {
+        if opening.identityRefusedBeforeProof {
+            return v3ClassifyAuthError(error)?.rawValue == "anisetteIdentityRefused" ? .refusedByApple : .nothing
+        }
+        guard attempt.origin == .kept || attempt.origin == .computer else { return .nothing }
+        switch v3AccountUnderlyingError(error) {
+        case ILoaderRemoteError.reprovisionRequired: return .unknownToServer
+        case ServerError.underlyingError(let code, _) where code == -22410 || code == -80045: return .refusedByApple
+        default: return .nothing
+        }
+    }
+
+    private func v3OpeningRecord() -> GrandSlamOpeningRecord {
+        GrandSlamOpeningRecord(onAccepted: { [weak self] in
+            guard let self else { return }
+            await self.v3SignInHandler?.signInReached(.password)
+            if let attempt = self.v3RemoteAnisetteLock.withLock({ self.v3RemoteAnisetteAttempt }) {
+                await V3RemoteIdentityContinuity.keepAccepted(attempt)
+            }
+        })
+    }
+
+    private func v3InstallRemoteIdentity(_ identity: V3RemoteAnisetteAttempt.Identity) throws {
         guard let refused = v3RemoteAnisetteLock.withLock({ v3RemoteAnisetteAttempt }) else {
             throw ILoaderRemoteError.consentRequired
         }
-        let next = try refused.withNewIdentity()
+        let next = try refused.replaced(by: identity)
         v3RemoteAnisetteLock.withLock { v3RemoteAnisetteAttempt = next; v3RemoteAnisetteContext = next.context }
         // cancel() may have reached only the refused context. Never admit new work then.
         if isCancelled || Task.isCancelled {
@@ -878,7 +966,9 @@ final class SignInOperation: BaseStandaloneOperation<StandaloneOperationContext,
         try self.v3ValidateReauthenticationIdentity(submittedAppleID: appleID)
         self.appleIDEmailAddress = appleID
         
+        await v3SignInHandler?.signInReached(.prepare)
         let anisetteData = try await self.getAnisetteData()
+        await v3SignInHandler?.signInReached(.opening)
         let handler = self.signInHandler
         
         let xcodeVersion = await AnisetteConfigManager.shared.resolvedXcodeVersion()

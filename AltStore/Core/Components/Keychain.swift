@@ -2103,9 +2103,9 @@ enum V3RemoteIdentityRecordIO {
         guard try read(load: load) == old else { throw V3RemoteIdentityError.stateChanged }
         // Updating account authorization never rotates the installation identity. The one
         // exception is V3_REMOTE_IDENTITY_RETRY_V1: Apple refused the saved identity in this
-        // sign-in, and a new one has just completed it.
+        // sign-in, or the person brought another one, and that other one has just completed it.
         if let old, rotatingRefused {
-            guard old.identityID != record.identityID, old.identity != record.identity,
+            guard old.identityID != record.identityID, old.identity != record.identity || old.adiPB != record.adiPB,
                   old.endpoint == record.endpoint else { throw V3RemoteIdentityError.stateChanged }
         } else if let old {
             guard old.identityID == record.identityID, old.endpoint == record.endpoint,
@@ -2123,6 +2123,44 @@ enum V3RemoteIdentityRecordIO {
         guard try read(load: load) == record else { throw V3RemoteIdentityError.stateChanged }
         try remove()
         guard try load() == nil else { throw V3RemoteIdentityError.storageUnverified }
+    }
+}
+// V3_KEPT_REMOTE_IDENTITY_V1
+// Kept next to the saved identity: the last one Apple let past the opening sign-in request, or
+// one the person copied from their own computer. Apple refuses most new identities, so a wrong
+// password or a cancelled code must not cost one that passed. It names the Mac the identity was
+// made as, because the identity has to keep that one. It holds no account or session data, and
+// the saved identity changes only when a sign-in completes.
+struct V3KeptRemoteIdentity: Codable, Equatable, Sendable, CustomStringConvertible, CustomDebugStringConvertible {
+    enum Source: String, Codable, Sendable { case accepted, computer }
+    var description: String { "Kept remote identity (redacted)" }
+    var debugDescription: String { description }
+    let source: Source
+    let record: V3RemoteIdentityRecord
+    let clientInfo: String
+    let userAgent: String
+
+    func validated() throws {
+        try record.validated()
+        guard record.routeBinding == nil, [clientInfo, userAgent].allSatisfy({
+            !$0.isEmpty && $0.utf8.count <= 512 && $0.utf8.allSatisfy { (32...126).contains($0) }
+        }) else { throw V3RemoteIdentityError.invalidRecord }
+    }
+    static func read(load: () throws -> Data?) throws -> V3KeptRemoteIdentity? {
+        guard let bytes = try load() else { return nil }
+        guard bytes.count <= 9_000_000,
+              let kept = try? PropertyListDecoder().decode(V3KeptRemoteIdentity.self, from: bytes) else {
+            throw V3RemoteIdentityError.invalidRecord
+        }
+        try kept.validated()
+        return kept
+    }
+    func write(load: () throws -> Data?, save: (Data) throws -> Void) throws {
+        try validated()
+        let encoder = PropertyListEncoder(); encoder.outputFormat = .binary
+        let bytes = try encoder.encode(self)
+        try save(bytes)
+        guard try load() == bytes else { throw V3RemoteIdentityError.storageUnverified }
     }
 }
 // No credentials or OTP data: finite mode + private route digest + reset/admission generation.
@@ -2155,6 +2193,7 @@ struct V3RemoteRouteMarker: Equatable, Sendable, CustomStringConvertible, Custom
 fileprivate extension LCEmbeddedSharedKeychain {
     static var remoteIdentityKey: String { "mac-jkcoxson-v1" }
     static var remoteRouteKey: String { "mac-jkcoxson-route-v1" }
+    static var keptIdentityKey: String { "mac-jkcoxson-kept-v1" }
     static func checkedRemoteStorage<T>(_ work: () throws -> T) throws -> T {
         do { return try work() }
         catch let error as V3RemoteIdentityError { throw error }
@@ -2196,6 +2235,33 @@ fileprivate extension LCEmbeddedSharedKeychain {
             }
         }
     }
+    static func keptRemoteIdentity() throws -> V3KeptRemoteIdentity? {
+        try checkedRemoteStorage {
+            try withSharedTransaction {
+                let remote = try remoteIdentityClient()
+                return try V3KeptRemoteIdentity.read { try remote.getData(keptIdentityKey) }
+            }
+        }
+    }
+    static func keepRemoteIdentity(_ kept: V3KeptRemoteIdentity) throws {
+        try withSharedTransaction {
+            let remote = try remoteIdentityClient()
+            try kept.write(load: { try remote.getData(keptIdentityKey) }, save: { try remote.set($0, key: keptIdentityKey) })
+        }
+    }
+    // An unreadable spare is worth nothing, so it goes too. Another identity's stays.
+    static func forgetKeptRemoteIdentity(_ identityID: String) throws {
+        try withSharedTransaction {
+            let remote = try remoteIdentityClient()
+            if let kept = try? V3KeptRemoteIdentity.read(load: { try remote.getData(keptIdentityKey) }),
+               kept.record.identityID != identityID { return }
+            try removeKeptIdentityLocked(remote)
+        }
+    }
+    static func removeKeptIdentityLocked(_ remote: V3PendingCertificateKeychainClient) throws {
+        try remote.remove(keptIdentityKey)
+        guard try remote.getData(keptIdentityKey) == nil else { throw V3RemoteIdentityError.storageUnverified }
+    }
     static func commitRemoteIdentity(_ next: V3RemoteIdentityRecord, replacing old: V3RemoteIdentityRecord?,
                                      credentials: LCEmbeddedAuthenticationSnapshot, expectedRoute: Data,
                                      rotatingRefused: Bool = false,
@@ -2232,6 +2298,8 @@ fileprivate extension LCEmbeddedSharedKeychain {
                 binding: oldMarker?.binding ?? Data(repeating: 0, count: 32))
             // Always advance, including missing identity: an already-captured handoff cannot resurrect it.
             try setRemoteRouteLocked(resetMarker.encoded, remote: remote)
+            // Starting over means without the spare as well.
+            try removeKeptIdentityLocked(remote)
             guard let old = try remote.getData(remoteIdentityKey) else { return }
             guard try remote.getData(remoteIdentityKey) == old else { throw V3RemoteIdentityError.stateChanged }
             try remote.remove(remoteIdentityKey)
@@ -2242,6 +2310,13 @@ fileprivate extension LCEmbeddedSharedKeychain {
 extension Keychain {
     func remoteIdentityRecord() throws -> V3RemoteIdentityRecord? {
         try LCEmbeddedSharedKeychain.remoteIdentityRecord()
+    }
+    func keptRemoteIdentity() throws -> V3KeptRemoteIdentity? { try LCEmbeddedSharedKeychain.keptRemoteIdentity() }
+    func keepRemoteIdentity(_ kept: V3KeptRemoteIdentity) throws {
+        try LCEmbeddedSharedKeychain.checkedRemoteStorage { try LCEmbeddedSharedKeychain.keepRemoteIdentity(kept) }
+    }
+    func forgetKeptRemoteIdentity(_ identityID: String) throws {
+        try LCEmbeddedSharedKeychain.checkedRemoteStorage { try LCEmbeddedSharedKeychain.forgetKeptRemoteIdentity(identityID) }
     }
     func commitRemoteIdentity(_ next: V3RemoteIdentityRecord, replacing old: V3RemoteIdentityRecord?,
                               credentials: LCEmbeddedAuthenticationSnapshot, expectedRoute: Data,
