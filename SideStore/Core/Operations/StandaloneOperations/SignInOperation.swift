@@ -897,10 +897,14 @@ final class SignInOperation: BaseStandaloneOperation<StandaloneOperationContext,
                 }
                 var next: V3PreparedRemoteIdentity?
                 while next == nil {
+                    // Making one begins with a request to Apple, which turns some away when several
+                    // arrive at once. So they start half a second apart.
+                    var pause = UInt64(serverFailures) * 1_000_000_000
                     while underway < budget.wantedAhead {
-                        let known = profile, pause = UInt64(serverFailures) * 1_000_000_000
-                        ahead.addTask { await Self.v3PrepareIdentity(profile: known, after: pause) }
+                        let known = profile, wait = pause
+                        ahead.addTask { await Self.v3PrepareIdentity(profile: known, after: wait) }
                         underway += 1
+                        pause += 500_000_000
                     }
                     guard let made = try await ahead.next() else { throw refusal }
                     underway -= 1
@@ -942,8 +946,8 @@ final class SignInOperation: BaseStandaloneOperation<StandaloneOperationContext,
     //   refuses (-80045, -29004), or when the server no longer takes it.
     // - It stays when no usable answer came or nobody has explained the answer yet, but before the
     //   password proof this sign-in goes on without it, and after a refused proof the next one does.
-    // - An answer about the account or the code, and anything after an accepted proof, says
-    //   nothing about it.
+    // - An answer about the account or the code, no answer to the proof, and anything after an
+    //   accepted proof say nothing about it.
     private enum V3IdentityVerdict { case nothing, noAnswer, unexplained, refusedByApple, unknownToServer }
     private func v3IdentityVerdict(_ error: Error, opening: GrandSlamOpeningRecord, attempt: V3RemoteAnisetteAttempt) -> V3IdentityVerdict {
         let kind = v3ClassifyAuthError(error)?.rawValue, lost = Self.v3AnswerWasLost(error)
@@ -955,8 +959,9 @@ final class SignInOperation: BaseStandaloneOperation<StandaloneOperationContext,
         case ServerError.underlyingError(let code, _) where [-22410, -80045, -29004].contains(code): return .refusedByApple
         default: break
         }
-        guard let kind, ["anisette", "network", "unknown"].contains(kind), !opening.proofAccepted else { return .nothing }
-        return opening.proofSent && (lost || kind == "network") ? .nothing : .unexplained
+        guard let kind, ["anisette", "network", "serviceUnavailable", "unknown"].contains(kind), !opening.proofAccepted else { return .nothing }
+        let unanswered = lost || kind == "network" || kind == "serviceUnavailable"
+        return opening.proofSent && unanswered ? .nothing : .unexplained
     }
 
     // The connection broke, or the server that prepares the sign-in failed. A timeout has already
@@ -976,7 +981,7 @@ final class SignInOperation: BaseStandaloneOperation<StandaloneOperationContext,
             if let attempt = self.v3RemoteAnisetteLock.withLock({ self.v3RemoteAnisetteAttempt }) {
                 await V3RemoteIdentityContinuity.keepAccepted(attempt)
             }
-        })
+        }, onBusy: { [weak self] in await self?.v3SignInHandler?.signInServerFailed() })
     }
 
     private func v3InstallRemoteIdentity(_ identity: V3RemoteAnisetteAttempt.Identity) throws {

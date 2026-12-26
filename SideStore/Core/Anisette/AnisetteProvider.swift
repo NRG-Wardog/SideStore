@@ -163,15 +163,17 @@ final class V3RemoteAttemptAuthorization: @unchecked Sendable {
 // opening sign-in request (-29004), before it looks at the account, and never changes
 // its answer for one identity. A sign-in the person started therefore tries the next
 // new identity by itself, on the same server, within these fixed bounds. On 2026-12-26
-// Apple accepted about one in twelve: twenty tries then fail one time in six, sixty one
-// time in two hundred. New identities are made a few at a time, because making one takes
-// seconds; Apple's sign-in is still asked about one after the other. The server failing
-// twice for everything underway ends the search. An answer that never arrives says nothing
-// about the identity, so the same one is asked about again: three times in all.
+// Apple refused 31 of 32 (cartouche-app/Cartouche#606): sixty tries then fail one time in
+// seven, two hundred fewer than one time in a hundred. The search stops at the first one
+// Apple accepts, after about thirty on average. New identities are made a few at a time,
+// because making one takes seconds; Apple's sign-in is still asked about one after the
+// other. The server failing twice for everything underway ends the search. An answer that
+// never arrives says nothing about the identity, so the same one is asked about again:
+// three times in all.
 struct V3RemoteIdentityRetryBudget {
-    static let maximumIdentities = 60
-    static let maximumDuration: TimeInterval = 180
-    static let preparedAhead = 3
+    static let maximumIdentities = 200
+    static let maximumDuration: TimeInterval = 300
+    static let preparedAhead = 4
     static let maximumServerFailures = 2 * preparedAhead
     static let maximumLostAnswers = 3
     private(set) var identities = 1

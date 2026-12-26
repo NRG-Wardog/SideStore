@@ -11937,9 +11937,11 @@ func v3AuthFailureStage(_ kind: V3AuthFailureKind) -> CombinedFailure.Stage {
 // - incorrectVerificationCode: wrong 2FA code (returns to credentials prompt)
 // - invalidAnisetteData: Anisette infrastructure failure
 // - accountRepairRequired: Apple requires account attention
-// - ServerError.badServerResponse / invalidResponseFormat / missingKey do not
-//   establish an outage: they can describe an empty/unparseable response or a
-//   missing field, but carry no safe typed HTTP status. Keep them unknown.
+// - ServerError.invalidResponseFormat with a typed HTTP status of 5xx or 429:
+//   Apple's sign-in server could not answer, or limits requests
+// - otherwise ServerError.badServerResponse / invalidResponseFormat / missingKey
+//   do not establish an outage: they can describe an empty/unparseable response
+//   or a missing field, but carry no safe typed HTTP status. Keep them unknown.
 // - ServerError.underlyingError with a GrandSlam rate-limit code: rateLimited
 // - ServerError.underlyingError -20970 / -29004: refused before the password
 // - known URL transport codes: network failure
@@ -12173,6 +12175,10 @@ func v3ClassifyAuthError(_ error: Error) -> V3AuthFailureKind? {
     if error is SideSign.AnisetteError || error is AnisetteKit.AnisetteError || error is ILoaderRemoteError { return .anisette }
     if let server = error as? ServerError {
         switch server {
+        case .invalidResponseFormat(_, let context?) where context.httpStatus == 429:
+            return .rateLimited
+        case .invalidResponseFormat(_, let context?) where (500...599).contains(context.httpStatus ?? 0):
+            return .serviceUnavailable
         // These response-shape cases have unsafe associated text/payload and
         // do not prove that Apple is unavailable. Only an explicit typed
         // outage should map to serviceUnavailable.
