@@ -40,7 +40,7 @@ inside each real tested Task.detached body to reproduce queue/account-change rac
 Remote URLSession is replaced only by an inert session type. There is no copied identity,
 authorization, lease or queue implementation.
 
-Cases cover restart reuse, the spare identity kept next to the saved one, credential-route/account separation, concurrent CAS, normal
+Cases cover restart reuse, the spare identity kept next to the saved one, the Mac the saved one signed in as, credential-route/account separation, concurrent CAS, normal
 sign-out retaining the provider identity, explicit reset, preservation of old local/Android
 data, provider/access-group separation, stale/malformed/oversized records, secure query
 attributes, storage failures and read-back, and diagnostics redaction. They also cover

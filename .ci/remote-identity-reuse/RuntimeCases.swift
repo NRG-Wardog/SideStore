@@ -47,6 +47,13 @@ func runRuntimeCases() async throws -> [String] {
         try fixtureCheck(data.identity == record.identity, "restored manual identity")
         try fixtureCheck(FixtureProviderBackend.shared.provisionCount == 1, "provision exactly once")
         try fixtureCheck(FixtureProviderBackend.shared.observed.count == 2, "new request fetch")
+        // It keeps the Mac it signed in as, also when the server names another one later.
+        FixtureProviderBackend.shared.setProfileRevision(2)
+        let later = try await V3RemoteRequestLeases.withAuthorizedRoute { try await AnisetteProvider.fetch() }
+        try fixtureCheck(later.identity == record.identity && later.clientInfo == data.clientInfo, "same Mac")
+        try fixtureCheck(try Keychain.shared.savedIdentityMac()?.clientInfo == data.clientInfo
+                         && Keychain.shared.savedIdentityMac()?.identityID == record.identityID, "described once saved")
+        try fixtureCheck(try Keychain.shared.keptRemoteIdentity() == nil, "a saved identity is no spare")
     }
     try await test("restart_reuses_identity_but_refreshes_profile_and_otp") {
         let record = fixtureRecord(binding: try fixtureBinding(fixtureCredentialsA)); try fixtureSave(record)

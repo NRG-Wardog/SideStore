@@ -21,7 +21,7 @@ enum V3ComputerIdentityFile {
     static func take() {
         guard let kept = try? load() else { return }
         do {
-            try Keychain.shared.keepRemoteIdentity(kept)
+            try V3RemoteIdentityContinuity.keep(kept)
             try FileManager.default.removeItem(at: FileManager.default.documentsDirectory.appendingPathComponent(name))
             debugLog("[V3_AUTH] computer_identity stored")
         } catch { debugLog("[V3_AUTH] computer_identity not_stored") }

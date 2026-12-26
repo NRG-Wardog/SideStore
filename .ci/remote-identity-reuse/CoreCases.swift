@@ -45,6 +45,11 @@ func fixtureKept(_ record: V3RemoteIdentityRecord = fixtureRecord(id: "32345678-
     V3KeptRemoteIdentity(source: .accepted, record: record, clientInfo: clientInfo, userAgent: "synthetic-user-agent")
 }
 
+func fixtureMac(_ record: V3RemoteIdentityRecord, clientInfo: String = "synthetic-Mac-it-signed-in-as",
+                userAgent: String = "synthetic-user-agent") -> V3SavedIdentityMac {
+    V3SavedIdentityMac(identityID: record.identityID, clientInfo: clientInfo, userAgent: userAgent)
+}
+
 func fixtureWriteCredentials(_ credentials: LCEmbeddedAuthenticationSnapshot,
                              keychain: Keychain = .shared) throws -> Data {
     try keychain.writeAuthenticationCredentials(appleID: credentials.appleIDEmailAddress!,
@@ -70,13 +75,15 @@ func runCoreCases() throws -> [String] {
         try fixtureCheck(try restartedClient.remoteIdentityRecord() == saved, "restarted client")
         try fixtureCheck(try restartedClient.remoteIdentityRecord()?.identity == saved.identity, "identity retained")
         // The spare next to it is separate: keeping or dropping one never touches the saved identity.
-        let kept = fixtureKept()
+        let kept = fixtureKept(), mac = fixtureMac(saved)
+        try Keychain.shared.describeSavedIdentity(mac)
         try Keychain.shared.keepRemoteIdentity(kept)
         try fixtureCheck(try restartedClient.keptRemoteIdentity() == kept, "kept identity and its Mac restored")
         try Keychain.shared.forgetKeptRemoteIdentity(saved.identityID)
         try fixtureCheck(try restartedClient.keptRemoteIdentity() == kept, "another identity's spare stays")
         try Keychain.shared.forgetKeptRemoteIdentity(kept.record.identityID)
         try fixtureCheck(try restartedClient.keptRemoteIdentity() == nil, "refused spare dropped")
+        try fixtureCheck(try restartedClient.savedIdentityMac() == mac, "the saved identity's own Mac untouched")
         try fixtureCheck(try restartedClient.remoteIdentityRecord() == saved, "saved identity untouched")
     }
     try test("credential_binding_is_normalized_and_length_delimited") {
@@ -175,9 +182,11 @@ func runCoreCases() throws -> [String] {
         try fixtureSave(saved)
         try Keychain.shared.keychain.set(Data("local-unchanged".utf8), key: "adiPb")
         try Keychain.shared.keepRemoteIdentity(fixtureKept())
+        try Keychain.shared.describeSavedIdentity(fixtureMac(saved))
         try Keychain.shared.resetRemoteIdentity()
         try fixtureCheck(try Keychain.shared.remoteIdentityRecord() == nil, "removed")
         try fixtureCheck(try Keychain.shared.keptRemoteIdentity() == nil, "spare removed as well")
+        try fixtureCheck(try Keychain.shared.savedIdentityMac() == nil, "description removed as well")
         try fixtureCheck(try Keychain.shared.keychain.getData("adiPb") == Data("local-unchanged".utf8), "local retained")
         try fixtureCheck(try Keychain.shared.keychain.getData("appleIDXcodeToken") != nil, "unrelated credential retained")
         try fixtureCheck(try Keychain.shared.remoteIdentityRouteMarker()?.mode == .readyRemote, "route provenance retained")
@@ -187,17 +196,23 @@ func runCoreCases() throws -> [String] {
         let corrupt = Data("synthetic-corrupt-record".utf8)
         FixtureSecurity.shared.seed(service: "fixture.container.remote-anisette", group: "fixture.entitled.group",
                                     account: "mac-jkcoxson-v1", bytes: corrupt)
-        FixtureSecurity.shared.seed(service: "fixture.container.remote-anisette", group: "fixture.entitled.group",
-                                    account: "mac-jkcoxson-kept-v1", bytes: corrupt)
+        for key in ["mac-jkcoxson-kept-v1", "mac-jkcoxson-saved-mac-v1"] {
+            FixtureSecurity.shared.seed(service: "fixture.container.remote-anisette", group: "fixture.entitled.group",
+                                        account: key, bytes: corrupt)
+        }
         try fixtureThrowsRemote("corrupt ordinary read", expected: .invalidRecord) {
             _ = try Keychain.shared.remoteIdentityRecord()
         }
         try fixtureThrowsRemote("corrupt spare read", expected: .invalidRecord) {
             _ = try Keychain.shared.keptRemoteIdentity()
         }
+        try fixtureThrowsRemote("corrupt description read", expected: .invalidRecord) {
+            _ = try Keychain.shared.savedIdentityMac()
+        }
         try Keychain.shared.resetRemoteIdentity()
         try fixtureCheck(try Keychain.shared.remoteIdentityRecord() == nil, "corrupt reset verified")
         try fixtureCheck(try Keychain.shared.keptRemoteIdentity() == nil, "corrupt spare reset verified")
+        try fixtureCheck(try Keychain.shared.savedIdentityMac() == nil, "corrupt description reset verified")
     }
     try test("protected_route_marker_is_bounded_and_redacted") {
         let binding = try fixtureBinding(fixtureCredentialsA)
@@ -259,8 +274,15 @@ func runCoreCases() throws -> [String] {
         }
         for info in ["", "synthetic\r\nInjected: header", String(repeating: "x", count: 513)] {
             try fixtureThrows("invalid spare Mac") { try Keychain.shared.keepRemoteIdentity(fixtureKept(clientInfo: info)) }
+            for mac in [fixtureMac(fixtureRecord(), clientInfo: info), fixtureMac(fixtureRecord(), userAgent: info)] {
+                try fixtureThrows("invalid description") { try Keychain.shared.describeSavedIdentity(mac) }
+            }
+        }
+        try fixtureThrows("description of nothing") {
+            try Keychain.shared.describeSavedIdentity(fixtureMac(fixtureRecord(id: "not-a-uuid")))
         }
         try fixtureCheck(try Keychain.shared.keptRemoteIdentity() == nil, "invalid spare never stored")
+        try fixtureCheck(try Keychain.shared.savedIdentityMac() == nil, "invalid description never stored")
     }
     try test("malformed_unknown_missing_and_oversized_storage_rejected") {
         var unknown = try fixtureMap(fixtureRecord()); unknown["secretToken"] = "synthetic-only"
@@ -288,6 +310,7 @@ func runCoreCases() throws -> [String] {
         let saved = fixtureRecord(binding: try fixtureBinding(fixtureCredentialsA))
         try fixtureSave(saved)
         try Keychain.shared.keepRemoteIdentity(fixtureKept())
+        try Keychain.shared.describeSavedIdentity(fixtureMac(saved))
         try Keychain.shared.resetRemoteIdentity()
         let queries = FixtureSecurity.shared.queries()
         try fixtureCheck(queries.count > 5, "all operations captured")
@@ -295,7 +318,7 @@ func runCoreCases() throws -> [String] {
             try fixtureCheck(query[kSecClass] as? String == kSecClassGenericPassword as String, "generic password")
             try fixtureCheck(query[kSecAttrService] as? String == "fixture.container.remote-anisette", "separate service")
             try fixtureCheck(query[kSecAttrAccessGroup] as? String == "fixture.entitled.group", "entitled access group")
-            try fixtureCheck(["mac-jkcoxson-v1", "mac-jkcoxson-route-v1", "mac-jkcoxson-kept-v1"].contains(query[kSecAttrAccount] as? String ?? ""), "provider account key")
+            try fixtureCheck(["mac-jkcoxson-v1", "mac-jkcoxson-route-v1", "mac-jkcoxson-kept-v1", "mac-jkcoxson-saved-mac-v1"].contains(query[kSecAttrAccount] as? String ?? ""), "provider account key")
             try fixtureCheck(query[kSecAttrSynchronizable] as? Bool == false, "not synchronizable")
             try fixtureCheck(query[kSecAttrAccessible] as? String == kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly as String, "device only")
             try fixtureCheck(query[kSecUseDataProtectionKeychain] as? Bool == true, "data protection")

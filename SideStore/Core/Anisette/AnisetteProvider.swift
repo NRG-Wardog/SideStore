@@ -305,7 +305,7 @@ enum V3RemoteIdentityContinuity {
         let authorization = try V3RemoteAttemptAuthorization(previous: previous)
         // The spare goes first: Apple let it past the opening request after it refused the saved
         // one, or the person has just brought it here.
-        if let kept = keptIdentity(), kept.record.identityID != previous?.identityID {
+        if let kept = keptIdentity(), kept.record.identityID != previous?.identityID, !sitsOut(kept.record.identityID) {
             return try V3RemoteAnisetteAttempt(record: previous, using: .kept(kept), authorization: authorization)
         }
         return try V3RemoteAnisetteAttempt(record: previous, using: .saved(profile(of: previous)),
@@ -316,11 +316,28 @@ enum V3RemoteIdentityContinuity {
         guard let kept = (try? Keychain.shared.keptRemoteIdentity()) ?? nil, (try? kept.madeAs()) != nil else { return nil }
         return kept
     }
-    // The Mac a saved identity was made as. Nil when an older build saved it: the server's own
+    // The Mac a saved identity signed in as. Nil when an older build saved it: the server's own
     // current answer is used then, as before.
-    static func profile(of record: V3RemoteIdentityRecord?) throws -> ILoaderRemoteProfile? {
-        guard let record, let kept = keptIdentity(), kept.record.identityID == record.identityID else { return nil }
-        return try kept.madeAs()
+    static func profile(of record: V3RemoteIdentityRecord?) -> ILoaderRemoteProfile? {
+        guard let record, let mac = (try? Keychain.shared.savedIdentityMac()) ?? nil,
+              mac.identityID == record.identityID else { return nil }
+        return try? .describing(clientInfo: mac.clientInfo, userAgent: mac.userAgent, endpoint: .macJkcoxson)
+    }
+    // A sign-in is not repeated after its password proof. When a spare failed there and nobody said
+    // why, the next sign-in goes without it and the one after that starts with it again. So a spare
+    // at fault never bars the way for good, and one that was not at fault is not lost.
+    private static let turn = NSLock()
+    private static var sittingOut: String?
+    static func sitOutOnce(_ attempt: V3RemoteAnisetteAttempt) { turn.withLock { sittingOut = attempt.identityID } }
+    private static func sitsOut(_ identityID: String) -> Bool {
+        turn.withLock {
+            defer { sittingOut = nil }
+            return sittingOut == identityID
+        }
+    }
+    static func keep(_ spare: V3KeptRemoteIdentity) throws {
+        try Keychain.shared.keepRemoteIdentity(spare)
+        turn.withLock { sittingOut = nil }
     }
     // V3_KEPT_REMOTE_IDENTITY_V1: Apple has just let a new identity past the opening request.
     // The person may still mistype the password or give up on the code; the next sign-in then
@@ -330,7 +347,7 @@ enum V3RemoteIdentityContinuity {
               let blob = state.adiPB else { return }
         let record = V3RemoteIdentityRecord(schemaVersion: 1, identityID: attempt.identityID,
             endpoint: state.profile.endpoint.rawValue, identity: state.identity, adiPB: blob, routeBinding: nil)
-        try? Keychain.shared.keepRemoteIdentity(V3KeptRemoteIdentity(source: .accepted, record: record,
+        try? keep(V3KeptRemoteIdentity(source: .accepted, record: record,
             clientInfo: state.profile.clientInfo, userAgent: state.profile.userAgent))
     }
     // Apple or the server turned the spare away for good. The saved identity is not touched.
@@ -371,6 +388,11 @@ enum V3RemoteIdentityContinuity {
             adiPB: blob, routeBinding: try binding(credentials))
         try Keychain.shared.commitRemoteIdentity(record, replacing: handoff.previous, credentials: credentials,
             expectedRoute: handoff.routeMarker, rotatingRefused: handoff.rotatesRefused)
+        // The sign-in is complete, whatever becomes of these two. Without its description the
+        // identity is used as the server's current Mac, as before. A spare that is saved is no spare.
+        try? Keychain.shared.describeSavedIdentity(V3SavedIdentityMac(identityID: record.identityID,
+            clientInfo: handoff.state.profile.clientInfo, userAgent: handoff.state.profile.userAgent))
+        try? Keychain.shared.forgetKeptRemoteIdentity(record.identityID)
     }
     static func resetExplicitly() throws {
         AuthManager.shared.v3BeginIdentityTransition()
@@ -504,7 +526,7 @@ enum V3RemoteRequestLeases {
             throw V3RemoteIdentityError.manualSignInRequired
         }
         let marker = try Keychain.shared.remoteIdentityRouteMarker()
-        let profile = try V3RemoteIdentityContinuity.profile(of: record)
+        let profile = V3RemoteIdentityContinuity.profile(of: record)
         let attempt = try V3RemoteAnisetteAttempt(record: record, using: .saved(profile), mayProvision: false, isAuthorized: {
             guard auth.v3IdentityIsStable, auth.v3IdentityStamp == stamp else { return false }
             do {

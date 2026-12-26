@@ -856,18 +856,22 @@ final class SignInOperation: BaseStandaloneOperation<StandaloneOperationContext,
                         try await attempt()
                     }
                 } catch {
+                    // A sign-in the person ended says nothing about the identity.
+                    guard !isCancelled, !Task.isCancelled else { throw error }
                     switch v3IdentityVerdict(error, opening: opening, attempt: current) {
                     case .nothing: throw error
                     case .noAnswer:
                         await v3SignInHandler?.signInServerFailed()
-                        if !isCancelled, !Task.isCancelled,
-                           budget.admitRepeat(at: ProcessInfo.processInfo.systemUptime) {
+                        if budget.admitRepeat(at: ProcessInfo.processInfo.systemUptime) {
                             try await Task.sleep(nanoseconds: UInt64(budget.lostAnswers) * 1_000_000_000)
                             continue
                         }
-                        // The server may never have a usable answer about a spare, and a spare goes first
-                        // in every sign-in. This one goes on without it. It stays: nobody refused it.
                         guard current.isSpare else { throw error }
+                    case .unexplained:
+                        if case ServerError.underlyingError = v3AccountUnderlyingError(error) {
+                            await v3SignInHandler?.signInIdentityRefused()
+                        } else { await v3SignInHandler?.signInServerFailed() }
+                        if opening.proofSent { V3RemoteIdentityContinuity.sitOutOnce(current) }
                     case .refusedByApple:
                         await v3SignInHandler?.signInIdentityRefused()
                         V3RemoteIdentityContinuity.dropKept(current)
@@ -933,21 +937,26 @@ final class SignInOperation: BaseStandaloneOperation<StandaloneOperationContext,
 
     // What a failed try says about the identity itself. A new or saved one is refused only by
     // -29004 to the opening request; a saved one the server no longer takes stays the person's own
-    // decision, as before. A spare goes first in every sign-in, so it is also given up when Apple
-    // says it was made as another Mac (-22410) or is of a kind it refuses (-80045), or when the
-    // server no longer takes it. Otherwise it would stand in the way of all later sign-ins.
-    private enum V3IdentityVerdict { case nothing, noAnswer, refusedByApple, unknownToServer }
+    // decision, as before. A spare goes first in every sign-in, so it must never bar the way:
+    // - It is given up when Apple says it was made as another Mac (-22410) or is of a kind it
+    //   refuses (-80045, -29004), or when the server no longer takes it.
+    // - It stays when no usable answer came or nobody has explained the answer yet, but before the
+    //   password proof this sign-in goes on without it, and after a refused proof the next one does.
+    // - An answer about the account or the code, and anything after an accepted proof, says
+    //   nothing about it.
+    private enum V3IdentityVerdict { case nothing, noAnswer, unexplained, refusedByApple, unknownToServer }
     private func v3IdentityVerdict(_ error: Error, opening: GrandSlamOpeningRecord, attempt: V3RemoteAnisetteAttempt) -> V3IdentityVerdict {
-        if opening.identityRefusedBeforeProof {
-            return v3ClassifyAuthError(error)?.rawValue == "anisetteIdentityRefused" ? .refusedByApple : .nothing
-        }
-        if !opening.proofSent, Self.v3AnswerWasLost(error) { return .noAnswer }
+        let kind = v3ClassifyAuthError(error)?.rawValue, lost = Self.v3AnswerWasLost(error)
+        if opening.identityRefusedBeforeProof { return kind == "anisetteIdentityRefused" ? .refusedByApple : .nothing }
+        if lost, !opening.proofSent { return .noAnswer }
         guard attempt.isSpare else { return .nothing }
         switch v3AccountUnderlyingError(error) {
         case ILoaderRemoteError.reprovisionRequired: return .unknownToServer
-        case ServerError.underlyingError(let code, _) where code == -22410 || code == -80045: return .refusedByApple
-        default: return .nothing
+        case ServerError.underlyingError(let code, _) where [-22410, -80045, -29004].contains(code): return .refusedByApple
+        default: break
         }
+        guard let kind, ["anisette", "network", "unknown"].contains(kind), !opening.proofAccepted else { return .nothing }
+        return opening.proofSent && (lost || kind == "network") ? .nothing : .unexplained
     }
 
     // The connection broke, or the server that prepares the sign-in failed. A timeout has already
