@@ -4655,7 +4655,10 @@ struct V3SetupCompletionInputs: Equatable {
 enum V3FailureGuidance {
     static func message(_ error: Error) -> String {
         if let combined = error as? CombinedFailure {
-            return combined.recovery + "\n" + combined.diagnosticLabel
+            // What went wrong comes first. The advice alone, for example "Reload the current status", does not
+            // say what the problem is. The error ID stands once, at the end.
+            let label = "\n" + combined.diagnosticLabel
+            return combined.safeMessage.replacingOccurrences(of: label, with: "") + "\n" + combined.recovery + label
         }
         // The earlier wording asserted "and nothing was changed". Nothing
         // supports that: an untyped failure can arrive after the service applied
