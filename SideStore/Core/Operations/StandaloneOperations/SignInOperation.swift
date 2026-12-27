@@ -690,15 +690,18 @@ final class SignInOperation: BaseStandaloneOperation<StandaloneOperationContext,
             v3DiagnosticAttemptClock = clock
             await handler.setDiagnosticAttemptClock(clock)
             await handler.recordDiagnosticProvider(attempt.provider, outcome: "working")
+            let opening = v3OpeningRecord()
             do {
                 let provider = attempt.provider
                 let result = try await withThrowingTaskGroup(of: V3DiagnosticSignInValue.self) { group in
                     group.addTask {
                         try await V3DiagnosticProviderRoute.$current.withValue(provider) {
-                            try await self.replacingRefusedIdentities {
-                                guard !self.isCancelled, !Task.isCancelled else { throw CancellationError() }
-                                let result = try await self.signIn(appleID: appleID, password: password)
-                                return V3DiagnosticSignInValue(account: result.0, session: result.1)
+                            try await GrandSlamOpeningRecord.$current.withValue(opening) {
+                                try await self.replacingRefusedIdentities {
+                                    guard !self.isCancelled, !Task.isCancelled else { throw CancellationError() }
+                                    let result = try await self.signIn(appleID: appleID, password: password)
+                                    return V3DiagnosticSignInValue(account: result.0, session: result.1)
+                                }
                             }
                         }
                     }
@@ -734,7 +737,7 @@ final class SignInOperation: BaseStandaloneOperation<StandaloneOperationContext,
                 if isCancelled || Task.isCancelled || v3IsAuthCancellation(error) { throw error }
                 let challengeSeen = await clock.challengeSeen
                 let appleStarted = await clock.appleRequestStarted
-                let failure = diagnosticRetryFailure(error, appleStarted: appleStarted, provider: attempt.provider, ownedContext: failedOwnedContext)
+                let failure = diagnosticRetryFailure(error, appleStarted: appleStarted, provider: attempt.provider, ownedContext: failedOwnedContext, opening: opening)
                 if challengeSeen { sequence.needsUser(attempt) }
                 sequence.failed(attempt, reason: failure)
                 await handler.recordDiagnosticProvider(attempt.provider,
@@ -756,7 +759,8 @@ final class SignInOperation: BaseStandaloneOperation<StandaloneOperationContext,
     }
 
     private func diagnosticRetryFailure(_ error: Error, appleStarted: Bool,
-        provider: V3DiagnosticProvider, ownedContext: OwnedODAAuthenticationContext?) -> V3DiagnosticProviderSequence.Failure {
+        provider: V3DiagnosticProvider, ownedContext: OwnedODAAuthenticationContext?,
+        opening: GrandSlamOpeningRecord) -> V3DiagnosticProviderSequence.Failure {
         // A timeout after an Apple request has begun has an uncertain account
         // outcome. It is not permission to submit credentials again.
         if error is V3DiagnosticAttemptTimeout {
@@ -768,6 +772,13 @@ final class SignInOperation: BaseStandaloneOperation<StandaloneOperationContext,
         // context; sequence challenge and identity/commit gates still apply.
         if provider == .onDevice, let ownedContext,
            let rejection = underlying as? OwnedODAInitialProviderRejection, rejection.matches(ownedContext) {
+            return .providerRejectedInit
+        }
+        // Apple refused the identity itself (-22410, -29004), and no password proof has left this
+        // device: the transport saw nothing but the opening request. Remote Mac is left out. Its
+        // search keeps records of its own, and when it ends, its answer is the one a person needs.
+        if provider != .remoteMac, appleStarted, !opening.proofSent,
+           case ServerError.underlyingError(let code, _) = underlying, [-22410, -29004].contains(code) {
             return .providerRejectedInit
         }
         guard let kind = v3ClassifyAuthError(error) else { return .unknown }
@@ -838,7 +849,7 @@ final class SignInOperation: BaseStandaloneOperation<StandaloneOperationContext,
         await v3SignInHandler?.signInStarted()
         guard v3RequireInteractiveCredentials, v3ReauthenticateAppleID == nil, !v3ForceProvisioningRetry,
               v3RemoteContextSnapshot() != nil else {
-            return try await GrandSlamOpeningRecord.$current.withValue(v3OpeningRecord()) { try await attempt() }
+            return try await GrandSlamOpeningRecord.$current.withValue(GrandSlamOpeningRecord.current ?? v3OpeningRecord()) { try await attempt() }
         }
         var budget = V3RemoteIdentityRetryBudget(startedAt: ProcessInfo.processInfo.systemUptime)
         return try await withThrowingTaskGroup(of: Result<V3PreparedRemoteIdentity, Error>.self) { ahead in

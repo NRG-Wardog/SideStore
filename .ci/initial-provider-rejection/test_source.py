@@ -12,21 +12,25 @@ class InitialRejectionSourceTests(unittest.TestCase):
    self.assertFalse(value['swift_executed'])
    self.assertEqual(len(value['outputs']),8)
    for name, digest in value['outputs'].items(): self.assertEqual(hashlib.sha256((output/name).read_bytes()).hexdigest(),digest)
-   for suffix in ['Sources/DeveloperPortal/Authentication.swift','initial-provider-rejection/authentication-projection.json','StandaloneOperations/SignInOperation.swift','Anisette/V3DiagnosticProviderSequence.swift']:
+   for suffix in ['Sources/DeveloperPortal/Authentication.swift','initial-provider-rejection/authentication-projection.json','StandaloneOperations/SignInOperation.swift','Anisette/V3DiagnosticProviderSequence.swift','Sources/Anisette/OwnedODAAuthenticationContext.swift']:
     self.assertTrue(any(path.endswith(suffix) for path in value['inputs']),suffix)
    consumer=(output/'RetryConsumer.swift').read_text()
    self.assertIn('private func diagnosticRetryFailure(',consumer)
    self.assertIn('func v3AuthenticationPhase<T>(',consumer)
    self.assertIn('struct V3DiagnosticProviderSequence:',consumer)
    self.assertIn('rejection.matches(ownedContext)',consumer)
+   self.assertIn('public final class GrandSlamOpeningRecord:',consumer)
+   self.assertIn('provider != .remoteMac, appleStarted, !opening.proofSent,',consumer)
  def test_join_cleanup_binding_and_identity_before_next(self):
   text=(ROOT/'SideStore/Core/Operations/StandaloneOperations/SignInOperation.swift').read_text()
   body=text.split('private func diagnosticAuthentication(',1)[1].split('private func diagnosticRetryFailure(',1)[0]
-  ordered=['withThrowingTaskGroup','defer { group.cancelAll() }','let failedOwnedContext = v3OwnedODAContextSnapshot()','if let owned = failedOwnedContext','await owned.finish()','if isCancelled || Task.isCancelled || v3IsAuthCancellation(error)','ownedContext: failedOwnedContext','if challengeSeen { sequence.needsUser(attempt) }','sequence.failed(attempt','sequence.previousAttemptStopped(attempt','credentialsCommitted: identityStamp != AuthManager.shared.v3IdentityStamp','sequence.continueAfterBackoff']
+  ordered=['let opening = v3OpeningRecord()','withThrowingTaskGroup','GrandSlamOpeningRecord.$current.withValue(opening)','defer { group.cancelAll() }','let failedOwnedContext = v3OwnedODAContextSnapshot()','if let owned = failedOwnedContext','await owned.finish()','if isCancelled || Task.isCancelled || v3IsAuthCancellation(error)','ownedContext: failedOwnedContext, opening: opening','if challengeSeen { sequence.needsUser(attempt) }','sequence.failed(attempt','sequence.previousAttemptStopped(attempt','credentialsCommitted: identityStamp != AuthManager.shared.v3IdentityStamp','sequence.continueAfterBackoff']
   position=0
   for item in ordered: position=body.index(item,position)+len(item)
   self.assertIn('identityStamp == AuthManager.shared.v3IdentityStamp',body)
   self.assertNotIn('reset',body.lower())
+  # A route without a search writes into the record of its attempt, so the attempt can be judged by it.
+  self.assertEqual(text.count('withValue(GrandSlamOpeningRecord.current ?? v3OpeningRecord())'),1)
  def test_terminal_diagnostics_are_typed_and_finite(self):
   text=(ROOT/'AltStore/AppDelegate.swift').read_text()
   branch=text.split('else if error is OwnedODAInitialProviderRejection {',1)[1].split('}',1)[0]

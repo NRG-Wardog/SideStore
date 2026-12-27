@@ -18,11 +18,15 @@ def generate(output,sidesign_root):
  app=read('AltStore/AppDelegate.swift')
  sequence=read('SideStore/Core/Anisette/V3DiagnosticProviderSequence.swift')
  operation=read('SideStore/Core/Operations/StandaloneOperations/SignInOperation.swift')
- parts=[sequence]
+ # The record of what Apple's transport saw is the real one, so only its own file may write it.
+ transport=sidesign_root/'Sources/Anisette/OwnedODAAuthenticationContext.swift'
+ inputs[str(transport)]=hashlib.sha256(transport.read_bytes()).hexdigest()
+ parts=['#if canImport(FoundationNetworking)\nimport FoundationNetworking\n#endif',sequence,
+  extraction.extract(transport.read_text(),'public final class GrandSlamOpeningRecord:')]
  for anchor in ['struct V3AuthenticationPhaseError:', 'func v3AuthenticationPhase<T>(', 'struct V3AnisetteAttemptError:', 'struct V3ProvisioningCauseError:', 'func v3AccountUnderlyingError(']:
   parts.append(extraction.extract(app,anchor))
  mapping=extraction.extract(operation,'private func diagnosticRetryFailure(')
- parts.append('struct RetryConsumer {\nlet ownedContext: OwnedODAAuthenticationContext?\n'+mapping+'\nfunc classify(_ error: Error, appleStarted: Bool = true, provider: V3DiagnosticProvider = .onDevice) -> V3DiagnosticProviderSequence.Failure { diagnosticRetryFailure(error, appleStarted: appleStarted, provider: provider, ownedContext: ownedContext) }\n}')
+ parts.append('struct RetryConsumer {\nlet ownedContext: OwnedODAAuthenticationContext?\nvar opening = GrandSlamOpeningRecord()\n'+mapping+'\nfunc classify(_ error: Error, appleStarted: Bool = true, provider: V3DiagnosticProvider = .onDevice) -> V3DiagnosticProviderSequence.Failure { diagnosticRetryFailure(error, appleStarted: appleStarted, provider: provider, ownedContext: ownedContext, opening: opening) }\n}')
  parts.append(read('.ci/initial-provider-rejection/BoundaryDoubles.swift'))
  parts.append(read('.ci/initial-provider-rejection/RuntimeCases.swift'))
  (output/'RetryConsumer.swift').write_text('\n'.join(parts))

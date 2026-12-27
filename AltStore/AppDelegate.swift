@@ -6640,6 +6640,7 @@ enum V3AuthFailureDiagnosticsPolicy {
         case "remoteIdentityManualSignInRequired": kindToken = "A16"
         case "signInRefusedBeforePassword": kindToken = "A17"
         case "anisetteIdentityRefused": kindToken = "A18"
+        case "anisetteIdentityNotAccepted": kindToken = "A19"
         default: kindToken = "A00"
         }
         return failureCode + "-" + kindToken
@@ -6712,7 +6713,7 @@ enum V3AuthTerminalFailureActionPolicy {
         }
         if retryable == false { return .blocked }
         switch kind {
-        case "rateLimited", "signInRefusedBeforePassword", "anisetteIdentityRefused":
+        case "rateLimited", "signInRefusedBeforePassword", "anisetteIdentityRefused", "anisetteIdentityNotAccepted":
             return .beginNewSignIn(title: "Start New Sign-In")
         case "invalidCredentials": return .beginNewSignIn(title: "Check Password and Start New Sign-In")
         case "invalidCode": return .beginNewSignIn(title: "Start New Sign-In to Enter a New Code")
@@ -6743,6 +6744,8 @@ enum V3AuthTerminalFailureActionPolicy {
             return "Check the Apple ID address for a typo, then start one new sign-in. If the address is right, do not keep trying: a new password or more attempts will not help and can lock the account."
         case .beginNewSignIn(_) where kind == "anisetteIdentityRefused":
             return "Your password is not the problem and nothing needs to be reset. Start a new sign-in later. If iLoader still signs in on your computer, this app can use its sign-in data: see Troubleshooting on the project page."
+        case .beginNewSignIn(_) where kind == "anisetteIdentityNotAccepted":
+            return "Start one new sign-in. If Apple does not accept it again, open Anisette Servers in Settings, tap Reset Remote Mac Identity, and sign in once more."
         case .beginNewSignIn(_) where kind == "invalidCode":
             return "This sign-in attempt ended. Start a new sign-in; Apple will request a fresh verification code after credentials are accepted."
         case .beginNewSignIn(_) where kind == "serviceUnavailable":
@@ -11903,7 +11906,7 @@ enum V3AuthFailureKind: String, Equatable {
     case accountRepairRequired
     case credentialStorage, credentialStorageUncertain
     case accountIdentityMismatch
-    case signInRefusedBeforePassword, anisetteIdentityRefused
+    case signInRefusedBeforePassword, anisetteIdentityRefused, anisetteIdentityNotAccepted
     case anisetteIdentityStateInvalid
     case remoteIdentityInvalidRecord, remoteIdentityStorageUnverified, remoteIdentityStateChanged, remoteIdentityManualSignInRequired
     case unknown
@@ -11921,7 +11924,7 @@ func v3AuthFailureStage(_ kind: V3AuthFailureKind) -> CombinedFailure.Stage {
     case .unknown: return .provisioning
     case .invalidCredentials, .appSpecificPasswordRequired, .invalidCode,
          .rateLimited, .serviceUnavailable, .accountRepairRequired, .accountIdentityMismatch,
-         .signInRefusedBeforePassword, .anisetteIdentityRefused:
+         .signInRefusedBeforePassword, .anisetteIdentityRefused, .anisetteIdentityNotAccepted:
         return .authentication
     }
 }
@@ -11944,6 +11947,7 @@ func v3AuthFailureStage(_ kind: V3AuthFailureKind) -> CombinedFailure.Stage {
 //   or a missing field, but carry no safe typed HTTP status. Keep them unknown.
 // - ServerError.underlyingError with a GrandSlam rate-limit code: rateLimited
 // - ServerError.underlyingError -20970 / -29004: refused before the password
+// - ServerError.underlyingError -22410 / -80045: the Anisette identity is not accepted
 // - known URL transport codes: network failure
 // Anything else is honestly reported as unknown.
 func v3IsAuthCancellation(_ error: Error) -> Bool {
@@ -12173,6 +12177,7 @@ func v3ClassifyAuthError(_ error: Error) -> V3AuthFailureKind? {
     // or every provider fails). Preserve that typed infrastructure category and
     // never forward its associated response/path text.
     if error is SideSign.AnisetteError || error is AnisetteKit.AnisetteError || error is ILoaderRemoteError { return .anisette }
+    if error is OwnedODAInitialProviderRejection { return .anisetteIdentityNotAccepted }
     if let server = error as? ServerError {
         switch server {
         case .invalidResponseFormat(_, let context?) where context.httpStatus == 429:
@@ -12194,6 +12199,9 @@ func v3ClassifyAuthError(_ error: Error) -> V3AuthFailureKind? {
             // Anisette identity. Neither says the password is wrong.
             if code == -20970 { return .signInRefusedBeforePassword }
             if code == -29004 { return .anisetteIdentityRefused }
+            // Apple knows the identity, but not as the Mac it is shown as now (-22410), or it is
+            // of a kind that Apple does not take (-80045). The account has no part in either.
+            if code == -22410 || code == -80045 { return .anisetteIdentityNotAccepted }
             return .unknown
         }
     }
@@ -13145,6 +13153,7 @@ enum V3AuthFailureDisplay {
         case "rateLimited": return "Too many authentication attempts. Apple is temporarily rate-limiting requests. Wait before trying again."
         case "signInRefusedBeforePassword": return "Apple refused this sign-in before checking your password."
         case "anisetteIdentityRefused": return "Apple turned this sign-in away before checking your account or password."
+        case "anisetteIdentityNotAccepted": return "Apple did not accept the sign-in data the app used. Your password is not the problem."
         case "serviceUnavailable": return "Apple's authentication service is temporarily unavailable. Try again later."
         case "anisetteIdentityStateInvalid": return LCAnisettePairError.safeMessage
         case "anisette": return "Authentication could not obtain valid Anisette data."
@@ -13196,7 +13205,7 @@ final class V3HeadlessAuthHandler: SignInHandler, AnisetteServerHandler {
     func setDiagnosticAttemptClock(_ clock: V3DiagnosticAttemptClock?) { diagnosticAttemptClock = clock }
     func recordDiagnosticProvider(_ provider: V3DiagnosticProvider, outcome: String) {
         guard let center = try? center(), center.ownsActiveSession(sessionID) else { return }
-        let allowed = ["working", "succeeded", "providerUnavailable", "transientNetwork", "timedOut", "cleanupPending", "stopped"]
+        let allowed = ["working", "succeeded", "providerUnavailable", "providerRejectedInit", "transientNetwork", "timedOut", "cleanupPending", "stopped"]
         guard allowed.contains(outcome) else { return }
         var rows = center.sessions[sessionID]?.diagnosticProviderResults ?? []
         if let index = rows.firstIndex(where: { $0["provider"] == provider.rawValue }) {

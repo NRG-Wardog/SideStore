@@ -1,17 +1,21 @@
-func initialProviderRetryConsumerCases() async throws {
-    let status: [String: any Sendable] = ["ec": -80045, "hsc": 500]
+// Apple's answer to the first request, as the real sign-in turns it into an error.
+private func refusal(_ ec: Int, hsc: Int, context: FixtureOwnedODAContext) async throws -> Error {
+    let status: [String: any Sendable] = ["ec": ec, "hsc": hsc]
     let response: [String: any Sendable] = ["Status": status]
     let session = FakeSession([Step(body: try plist(["Response": response]))])
-    let ownedContext = FixtureOwnedODAContext()
-    var rejection: Error?
     do {
-        _ = try await OwnedODAAuthentication.$current.withValue(ownedContext) {
+        _ = try await OwnedODAAuthentication.$current.withValue(context) {
             try await v3AuthenticationPhase(.appleAuthentication) {
                 try await DeveloperPortal(session: session).authenticate(appleID: "test@example.invalid", password: "synthetic", anisetteData: fixedAnisette(), xcodeVersion: "synthetic")
             }
         }
-    } catch { rejection = error }
-    guard let rejection else { throw FixtureFailure.assertion("real producer did not reject") }
+    } catch { return error }
+    throw FixtureFailure.assertion("real producer did not reject")
+}
+
+func initialProviderRetryConsumerCases() async throws {
+    let ownedContext = FixtureOwnedODAContext()
+    let rejection = try await refusal(-80045, hsc: 500, context: ownedContext)
     try expect(rejection is V3AuthenticationPhaseError, "actual auth-phase wrapper")
     let consumer = RetryConsumer(ownedContext: ownedContext)
     try expect(RetryConsumer(ownedContext: FixtureOwnedODAContext()).classify(rejection) == .unknown, "genuine marker from context A rejected for context B")
@@ -28,6 +32,26 @@ func initialProviderRetryConsumerCases() async throws {
                          V3DiagnosticAttemptTimeout(), URLError(.timedOut), URLError(.networkConnectionLost)]
     for error in uncertainErrors {
         try expect(consumer.classify(error) == .unknown, "generic/ambiguous error cannot grant retry")
+    }
+    // Apple's numbered refusals of the identity itself. The next provider may follow only while the
+    // record of the transport shows no password proof, and never after Remote Mac's own search.
+    for (code, hsc) in [(-22410, 200), (-29004, 433)] {
+        let refused = try await refusal(code, hsc: hsc, context: ownedContext)
+        try expect(!(v3AccountUnderlyingError(refused) is OwnedODAInitialProviderRejection), "a numbered refusal carries no marker")
+        try expect(consumer.classify(refused) == .providerRejectedInit, "\(code) before the password lets the next provider follow")
+        try expect(RetryConsumer(ownedContext: nil).classify(refused, provider: .remoteServer) == .providerRejectedInit, "\(code) says the same about a configured server")
+        try expect(consumer.classify(refused, provider: .remoteMac) == .unknown, "\(code) after Remote Mac's search is the answer")
+        try expect(consumer.classify(refused, appleStarted: false) == .unknown, "\(code) without a request to Apple")
+        try expect(consumer.classify(NSError(domain: "SideSign.ServerError", code: code)) == .unknown, "a bare \(code) is no evidence")
+        let later = RetryConsumer(ownedContext: ownedContext)
+        later.opening.willSend("init")
+        try expect(later.classify(refused) == .providerRejectedInit, "\(code) to the opening request")
+        later.opening.willSend("complete")
+        try expect(later.classify(refused) == .unknown, "\(code) once a password proof was sent")
+    }
+    for code in [-20970, -22406, -22411, -20101, -20209, 22410] {
+        let other = try await refusal(code, hsc: 433, context: ownedContext)
+        try expect(consumer.classify(other) == .unknown, "\(code) is about the account, or unknown")
     }
     let plan = V3DiagnosticProviderPlan(["onDevice", "remoteMac", "remoteServer"])!
     var sequence = V3DiagnosticProviderSequence(plan: plan)
